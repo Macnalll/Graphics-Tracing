@@ -33,6 +33,7 @@ static const float moveStep = 0.5f;
 static const float turnStep = 0.05f;
 
 static const float TILE_SIZE = 16.0f;
+static const int TILE_RADIUS = 3;
 static const float ROAD_HALF_WIDTH = 3.2f;
 static const glm::vec3 waterColor(0.12f, 0.36f, 0.45f);
 
@@ -110,6 +111,9 @@ struct SeabedTile {
 
 	// Shader variable IDs
 	GLuint mvpMatrixID;
+	GLuint modelMatrixID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
 	GLuint textureSamplerID;
 	GLuint programID;
 
@@ -143,6 +147,9 @@ struct SeabedTile {
 		}
 		
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 
 		textureID = LoadTexture("../final/assets/sand.jpg");
@@ -173,6 +180,11 @@ struct SeabedTile {
 		// Set MVP matrix
 		glm::mat4 mvp = cameraMatrix * modelMatrix;
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		
+		// Fog model matrix and camera position
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
 		// Set textureSampler to use texture unit 0
 		glActiveTexture(GL_TEXTURE0);
@@ -238,6 +250,9 @@ struct Road {
 
 	// Shader variable IDs
 	GLuint mvpMatrixID;
+	GLuint modelMatrixID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
 	GLuint textureSamplerID;
 	GLuint programID;
 
@@ -245,8 +260,8 @@ struct Road {
 		this->position = position;
 		this->scale = scale;
 
-		// Function to repeat the road image
-		float repeats = (2.0f * scale.x) / 9.6f;
+		// Function to repeat the road image, stretched to a whole number
+		float repeats = std::round((2.0f * scale.x) / 9.6f);
 		for (int i = 0; i < 4; ++i) {
 			uv_buffer_data[2 * i] *= repeats;
 		}
@@ -276,6 +291,9 @@ struct Road {
 		}
 
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 
 		textureID = LoadTexture("../final/assets/road.jpg");
@@ -304,6 +322,10 @@ struct Road {
 
 		glm::mat4 mvp = cameraMatrix * modelMatrix;
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
@@ -398,9 +420,21 @@ int main(void)
 
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
-
-		tile.render(vp);
-		road.render(vp);
+		
+		// infinite scene code, moves the tiles so there are always tiles surrounding the camera
+		int centreX = (int)std::floor(eye_center.x / TILE_SIZE + 0.5f);
+		int centreZ = (int)std::floor(eye_center.z / TILE_SIZE + 0.5f);
+		for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
+			for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
+				tile.position = glm::vec3(i * TILE_SIZE, 0.0f, j * TILE_SIZE);
+				tile.render(vp);
+			}
+			// The road runs along x through z = 0, one piece per tile column
+			road.position = glm::vec3(i * TILE_SIZE, 0.01f, 0.0f);
+			road.render(vp);
+		}
+		//tile.render(vp);
+		//road.render(vp);
 
 		// FPS tracking
 		frames++;
