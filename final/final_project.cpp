@@ -50,6 +50,19 @@ static const int TILE_RADIUS = 3;
 static const float ROAD_HALF_WIDTH = 3.2f;
 static const glm::vec3 waterColor(0.12f, 0.36f, 0.45f);
 
+// varied surface level outside of the road
+static const float FLAT_HALF_WIDTH = 7.0f;
+static const float HILL_BLEND = 5.0f;
+static float seabedHeight(float x, float z) {
+	float h = 1.6f * std::sin(0.050f * x + 0.3f) * std::cos(0.043f * z - 0.7f)
+			+ 0.8f * std::sin(0.110f * x - 0.9f) * std::sin(0.093f * z + 1.3f)
+			+ 0.35f * std::sin(0.23f * x + 0.19f * z)
+			+ 1.0f;
+	float t = glm::clamp((std::fabs(z) - FLAT_HALF_WIDTH) / HILL_BLEND, 0.0f, 1.0f);
+	float blend = t * t * (3.0f - 2.0f * t);
+	return h * blend;
+}
+
 static void updateLookat() {
 	glm::vec3 viewDir(std::sin(cameraYaw) * std::cos(cameraPitch),
 	                  std::sin(cameraPitch),
@@ -85,34 +98,14 @@ struct SeabedTile {
 	glm::vec3 position;
 	glm::vec3 scale;
 
-	GLfloat vertex_buffer_data[12] = {
-		-1.0f, 0.0f, -1.0f,
-		 1.0f, 0.0f, -1.0f,
-		 1.0f, 0.0f,  1.0f,
-		-1.0f, 0.0f,  1.0f,
-	};
+	static const int GRID = 32;
 
-	GLfloat color_buffer_data[12] = {
-		1.0f, 1.0f, 1.0f,
-		1.0f, 1.0f, 1.0f,
-		1.0f, 1.0f, 1.0f,
-		1.0f, 1.0f, 1.0f,
-	};
-	
-	GLfloat uv_buffer_data[8] = {
-		0.0f, 0.0f,
-		4.0f, 0.0f,
-		4.0f, 4.0f,
-		0.0f, 4.0f,
-	};
-	
-	GLuint index_buffer_data[12] = {
-		0, 2, 1,
-		0, 3, 2,
-
-		0, 1, 2,
-		0, 2, 3,
-	};
+	// Buffers are now filled in with a function
+	// rather than manually as they are not all the same size
+	std::vector<GLfloat> vertex_buffer_data;
+	std::vector<GLfloat> color_buffer_data;
+	std::vector<GLfloat> uv_buffer_data;
+	std::vector<GLuint> index_buffer_data;
 
 	// OpenGL buffers
 	GLuint vertexArrayID;
@@ -128,11 +121,29 @@ struct SeabedTile {
 	GLuint cameraPositionID;
 	GLuint waterColorID;
 	GLuint textureSamplerID;
+	GLuint useHeightID;
 	GLuint programID;
 
 	void initialize(glm::vec3 position, glm::vec3 scale) {
 		this->position = position;
 		this->scale = scale;
+
+		// vertices between -1 and 1
+		for (int i = 0; i <= GRID; ++i) {
+			for (int j = 0; j <= GRID; ++j) {
+				float u = (float)j / GRID, v = (float)i / GRID;
+				vertex_buffer_data.insert(vertex_buffer_data.end(), { -1.0f + 2.0f * u, 0.0f, -1.0f + 2.0f * v });
+				color_buffer_data.insert(color_buffer_data.end(), { 1.0f, 1.0f, 1.0f });
+				uv_buffer_data.insert(uv_buffer_data.end(), { 4.0f * u, 4.0f * v });
+			}
+		}
+		for (int i = 0; i < GRID; ++i) {
+			for (int j = 0; j < GRID; ++j) {
+				GLuint a = i * (GRID + 1) + j, b = a + GRID + 1;
+				index_buffer_data.insert(index_buffer_data.end(), { a, b, a + 1, a + 1, b, b + 1 });
+				index_buffer_data.insert(index_buffer_data.end(), { a, a + 1, b, a + 1, b + 1, b });
+			}
+		}
 
 		// Create array and buffer objects
 		glGenVertexArrays(1, &vertexArrayID);
@@ -140,19 +151,19 @@ struct SeabedTile {
 		
 		glGenBuffers(1, &vertexBufferID);
 		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
-		glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_buffer_data), vertex_buffer_data, GL_STATIC_DRAW);
+		glBufferData(GL_ARRAY_BUFFER, vertex_buffer_data.size() * sizeof(GLfloat), vertex_buffer_data.data(), GL_STATIC_DRAW);
 		
 		glGenBuffers(1, &colorBufferID);
 		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
-		glBufferData(GL_ARRAY_BUFFER, sizeof(color_buffer_data), color_buffer_data, GL_STATIC_DRAW);
+		glBufferData(GL_ARRAY_BUFFER, color_buffer_data.size() * sizeof(GLfloat), color_buffer_data.data(), GL_STATIC_DRAW);
 		
 		glGenBuffers(1, &uvBufferID);
 		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
-		glBufferData(GL_ARRAY_BUFFER, sizeof(uv_buffer_data), uv_buffer_data, GL_STATIC_DRAW);
+		glBufferData(GL_ARRAY_BUFFER, uv_buffer_data.size() * sizeof(GLfloat), uv_buffer_data.data(), GL_STATIC_DRAW);
 		
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(index_buffer_data), index_buffer_data, GL_STATIC_DRAW);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLfloat), index_buffer_data.data(), GL_STATIC_DRAW);
 		
 		programID = LoadShadersFromFile("../final/shader/tile.vert", "../final/shader/tile.frag");
 		if (programID == 0) {
@@ -164,6 +175,7 @@ struct SeabedTile {
 		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
 		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		useHeightID = glGetUniformLocation(programID, "useHeight");
 
 		textureID = LoadTexture("../final/assets/sand.jpg");
 	}
@@ -204,8 +216,9 @@ struct SeabedTile {
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
+		glUniform1i(useHeightID, 1);
 		
-		glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, (void *)0);
+		glDrawElements(GL_TRIANGLES, (GLsizei)index_buffer_data.size(), GL_UNSIGNED_INT, (void *)0);
 
 		glDisableVertexAttribArray(0);
 		glDisableVertexAttribArray(1);
@@ -1246,13 +1259,15 @@ int main(void)
 		manta.bank += (-turnInput * 0.35f - manta.bank) * ease;
 		mantaForward = glm::vec3(std::sin(manta.rotationY), 0.0f, std::cos(manta.rotationY));
 		manta.position += mantaForward * mantaSpeed * deltaTime;
-		manta.position.y = glm::clamp(manta.position.y + climbInput * mantaClimbSpeed * deltaTime, 0.8f, 8.0f);
+		float groundHeight = seabedHeight(manta.position.x, manta.position.z);
+		manta.position.y = glm::clamp(manta.position.y + climbInput * mantaClimbSpeed * deltaTime, 
+			groundHeight + 0.8f, groundHeight + 8.0f);
 
 		// camera does not follow movement directly, eases into movement instead
 		if (!freeCamera) {
 			glm::vec3 target = manta.position - mantaForward * followDistance + glm::vec3(0.0f, followHeight, 0.0f);
 			eye_center += (target - eye_center) * std::min(1.0f, deltaTime * 4.0f);
-			eye_center.y = std::max(eye_center.y, 0.5f);
+			eye_center.y = std::max(eye_center.y, seabedHeight(eye_center.x, eye_center.z) + 0.5f);
 			lookat = manta.position + mantaForward * 2.0f + glm::vec3(0.0f, 0.5f, 0.0f);
 		}
 		
@@ -1323,7 +1338,7 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 		if (freeCamera)
 		{
 			glm::vec3 d = glm::normalize(lookat - eye_center);
-			cameraYaw = std::atan2(d.x, d.y);
+			cameraYaw = std::atan2(d.x, d.z);
 			cameraPitch = std::asin(d.y);
 		}
 		std::cout << (freeCamera ? "free camera" : "following manta") << std::endl;
