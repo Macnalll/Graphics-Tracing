@@ -18,6 +18,9 @@
 #include <sstream>
 #include <cmath>
 #include <algorithm>
+#include <map>
+#include <cassert>
+#include <cstring>
 
 static GLFWwindow *window;
 static const int windowWidth = 1280;
@@ -565,9 +568,352 @@ struct BusStop {
 };
 
 
-// Manta ray - skinned and animated GLTF model that hovers above the sea floor
+
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
 
+// hash function for repeatable randomness of objects
+static float hash01(int a, int b, int c) {
+	unsigned int h = (unsigned int)a * 73856093u ^ (unsigned int)b * 19349663u ^ (unsigned int)c * 83492791u;
+	h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+	return (h & 0xffffff) / 16777216.0f;
+}
+
+// Load all props into the scene
+struct Model {
+	glm::mat4 modelMatrix;
+
+	// Decorations, scaled to scene size
+	int objectNode;
+	glm::mat4 baseMatrix;
+	float size;
+
+	// Shader variable IDs
+	GLuint mvpMatrixID;
+	GLuint modelMatrixID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
+	GLuint textureSamplerID;
+	GLuint programID;
+	GLuint textureID;
+
+	tinygltf::Model model;
+
+	// Each VAO corresponds to each mesh primitive in the GLTF model
+	struct PrimitiveObject {
+		GLuint vao;
+		std::map<int, GLuint> vbos;
+	};
+	std::vector<PrimitiveObject> primitiveObjects;
+
+	// Multiple meshes in objects, so save the first meshes
+	std::map<int, int> meshFirstPrimitive;
+
+	bool loadModel(tinygltf::Model &model, const char *filename) {
+		tinygltf::TinyGLTF loader;
+		std::string err;
+		std::string warn;
+
+		bool res = loader.LoadASCIIFromFile(&model, &err, &warn, filename);
+		if (!warn.empty()) {
+			std::cout << "WARN: " << warn << std::endl;
+		}
+
+		if (!err.empty()) {
+			std::cout << "ERR: " << err << std::endl;
+		}
+
+		if (!res)
+			std::cout << "Failed to load glTF: " << filename << std::endl;
+		else
+			std::cout << "Loaded glTF: " << filename << std::endl;
+
+		return res;
+	}
+
+	// Transform for each node
+	glm::mat4 getNodeTransform(const tinygltf::Node &node) {
+		glm::mat4 transform(1.0f);
+		if (node.matrix.size() == 16) {
+			for (int i = 0; i < 16; ++i) transform[i / 4][i % 4] = (float)node.matrix[i];
+		} else {
+			if (node.translation.size() == 3)
+				transform = glm::translate(transform, glm::vec3(node.translation[0], node.translation[1], node.translation[2]));
+			if (node.rotation.size() == 4)
+				transform *= glm::mat4_cast(glm::quat((float)node.rotation[3], (float)node.rotation[0], (float)node.rotation[1], (float)node.rotation[2]));
+			if (node.scale.size() == 3)
+				transform = glm::scale(transform, glm::vec3(node.scale[0], node.scale[1], node.scale[2]));
+		}
+		return transform;
+	}
+
+	// Create a bounding box for each mesh that belongs to the node
+	void growBounds(int nodeIndex, const glm::mat4 &transform, glm::vec3 &lo, glm::vec3 &hi) {
+		const tinygltf::Node &node = model.nodes[nodeIndex];
+		if (node.mesh >= 0) {
+			for (const tinygltf::Primitive &primitive : model.meshes[node.mesh].primitives) {
+				const tinygltf::Accessor &a = model.accessors[primitive.attributes.at("POSITION")];
+				for (int c = 0; c < 8; ++c) {
+					glm::vec3 corner((c & 1) ? a.maxValues[0] : a.minValues[0],
+					                 (c & 2) ? a.maxValues[1] : a.minValues[1],
+					                 (c & 4) ? a.maxValues[2] : a.minValues[2]);
+					glm::vec3 p = glm::vec3(transform * glm::vec4(corner, 1.0f));
+					lo = glm::min(lo, p);
+					hi = glm::max(hi, p);
+				}
+			}
+		}
+		for (int child : node.children) growBounds(child, transform * getNodeTransform(model.nodes[child]), lo, hi);
+	}
+
+	void initialize(const char *filename, const char *nodeName, float scale) {
+		if (!loadModel(model, filename)) {
+			return;
+		}
+
+		// find the object node by its name
+		objectNode = -1;
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			if (model.nodes[n].name == nodeName) objectNode = (int)n;
+		}
+		if (objectNode < 0) {
+			std::cerr << "Node not found: " << nodeName << std::endl;
+			return;
+		}
+
+		// Prepare buffers for rendering
+		primitiveObjects = bindModel(model);
+
+		// keep upright rotation, change position and scale based on the world
+		glm::mat4 nodeRotation = getNodeTransform(model.nodes[objectNode]);
+		nodeRotation[3] = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+		glm::vec3 lo(1e30f), hi(-1e30f);
+		growBounds(objectNode, nodeRotation, lo, hi);
+		glm::vec3 extent = hi - lo;
+		baseMatrix = glm::scale(glm::mat4(1.0f), glm::vec3(scale))
+		           * glm::translate(glm::mat4(1.0f), glm::vec3(-0.5f * (lo.x + hi.x), -lo.y, -0.5f * (lo.z + hi.z)))
+		           * nodeRotation;
+		size = scale * std::max(extent.x, std::max(extent.y, extent.z));
+		modelMatrix = glm::mat4(1.0f);
+
+		// use tile shaders for fog
+		programID = LoadShadersFromFile("../final/shader/tile.vert", "../final/shader/tile.frag");
+		if (programID == 0) {
+			std::cerr << "Failed to load shaders." << std::endl;
+		}
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
+		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+
+		// use a fully white texture to maintain the original colour
+		GLubyte whitePixel[4] = { 255, 255, 255, 255 };
+		glGenTextures(1, &textureID);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	}
+
+	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects,
+				tinygltf::Model &model, tinygltf::Mesh &mesh) {
+
+		std::map<int, GLuint> vbos;
+		for (size_t i = 0; i < model.bufferViews.size(); ++i) {
+			const tinygltf::BufferView &bufferView = model.bufferViews[i];
+
+			int target = bufferView.target;
+
+			if (bufferView.target == 0) {
+				continue;
+			}
+
+			const tinygltf::Buffer &buffer = model.buffers[bufferView.buffer];
+			GLuint vbo;
+			glGenBuffers(1, &vbo);
+			glBindBuffer(target, vbo);
+			glBufferData(target, bufferView.byteLength,
+						&buffer.data.at(0) + bufferView.byteOffset, GL_STATIC_DRAW);
+
+			vbos[i] = vbo;
+		}
+
+		// record where this mesh's primitives start
+		meshFirstPrimitive[(int)(&mesh - &model.meshes[0])] = (int)primitiveObjects.size();
+
+		// Each mesh can contain several primitives (or parts), each we need to
+		// bind to an OpenGL vertex array object
+		for (size_t i = 0; i < mesh.primitives.size(); ++i) {
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+			tinygltf::Accessor indexAccessor = model.accessors[primitive.indices];
+
+			GLuint vao;
+			glGenVertexArrays(1, &vao);
+			glBindVertexArray(vao);
+
+			for (auto &attrib : primitive.attributes) {
+				tinygltf::Accessor accessor = model.accessors[attrib.second];
+				int byteStride =
+					accessor.ByteStride(model.bufferViews[accessor.bufferView]);
+				glBindBuffer(GL_ARRAY_BUFFER, vbos[accessor.bufferView]);
+
+				int size = 1;
+				if (accessor.type != TINYGLTF_TYPE_SCALAR) {
+					size = accessor.type;
+				}
+
+				// locations match tile vert, use material's base colour
+				int vaa = -1;
+				if (attrib.first.compare("POSITION") == 0) vaa = 0;
+				if (attrib.first.compare("TEXCOORD_0") == 0) vaa = 2;
+				if (attrib.first.compare("NORMAL") == 0) vaa = 3;
+				if (vaa > -1) {
+					glEnableVertexAttribArray(vaa);
+					glVertexAttribPointer(vaa, size, accessor.componentType,
+										accessor.normalized ? GL_TRUE : GL_FALSE,
+										byteStride, BUFFER_OFFSET(accessor.byteOffset));
+				} else {
+					std::cout << "vaa missing: " << attrib.first << std::endl;
+				}
+			}
+
+			// Record VAO for later use
+			PrimitiveObject primitiveObject;
+			primitiveObject.vao = vao;
+			primitiveObject.vbos = vbos;
+			primitiveObjects.push_back(primitiveObject);
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void bindModelNodes(std::vector<PrimitiveObject> &primitiveObjects,
+						tinygltf::Model &model,
+						tinygltf::Node &node) {
+		// Bind buffers for the current mesh at the node
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			bindMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+
+		// Recursive into children nodes
+		for (size_t i = 0; i < node.children.size(); i++) {
+			assert((node.children[i] >= 0) && (node.children[i] < (int)model.nodes.size()));
+			bindModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	std::vector<PrimitiveObject> bindModel(tinygltf::Model &model) {
+		std::vector<PrimitiveObject> primitiveObjects;
+
+		// bind for each object individually
+		bindModelNodes(primitiveObjects, model, model.nodes[objectNode]);
+		return primitiveObjects;
+	}
+
+	void drawMesh(const std::vector<PrimitiveObject> &primitiveObjects,
+				tinygltf::Model &model, tinygltf::Mesh &mesh) {
+		
+		int first = meshFirstPrimitive.at((int)(&mesh - &model.meshes[0]));
+
+		for (size_t i = 0; i < mesh.primitives.size(); ++i)
+		{
+			GLuint vao = primitiveObjects[first + i].vao;
+			std::map<int, GLuint> vbos = primitiveObjects[first + i].vbos;
+
+			glBindVertexArray(vao);
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+			tinygltf::Accessor indexAccessor = model.accessors[primitive.indices];
+
+			// send object's colour as vertexColor
+			glm::vec3 baseColor(1.0f);
+			if (primitive.material >= 0) {
+				const std::vector<double> &f = model.materials[primitive.material].pbrMetallicRoughness.baseColorFactor;
+				baseColor = glm::pow(glm::vec3((float)f[0], (float)f[1], (float)f[2]), glm::vec3(1.0f / 2.2f));
+			}
+			glVertexAttrib3f(1, baseColor.r, baseColor.g, baseColor.b);
+
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbos.at(indexAccessor.bufferView));
+
+			glDrawElements(primitive.mode, (GLsizei)indexAccessor.count,
+						indexAccessor.componentType,
+						BUFFER_OFFSET(indexAccessor.byteOffset));
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void drawModelNodes(const std::vector<PrimitiveObject>& primitiveObjects,
+						tinygltf::Model &model, tinygltf::Node &node) {
+		// Draw the mesh at the node, and recursively do so for children nodes
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			drawMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+		for (size_t i = 0; i < node.children.size(); i++) {
+			drawModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	void drawModel(const std::vector<PrimitiveObject>& primitiveObjects,
+				tinygltf::Model &model) {
+		drawModelNodes(primitiveObjects, model, model.nodes[objectNode]);
+	}
+
+	void render(glm::mat4 cameraMatrix) {
+		glUseProgram(programID);
+
+		// Location, then specific object's size
+		glm::mat4 M = modelMatrix * baseMatrix;
+		glm::mat4 mvp = cameraMatrix * M;
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &M[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
+
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 0);
+
+		// Draw the GLTF model
+		glDisable(GL_CULL_FACE);
+		drawModel(primitiveObjects, model);
+		glEnable(GL_CULL_FACE);
+	}
+
+	void cleanup() {
+		for (const PrimitiveObject &primitiveObject : primitiveObjects) {
+			glDeleteVertexArrays(1, &primitiveObject.vao);
+		}
+		// Remove each copy of buffers
+		std::vector<GLuint> deleted;
+		for (const PrimitiveObject &primitiveObject : primitiveObjects) {
+			for (const auto &vbo : primitiveObject.vbos) {
+				if (std::find(deleted.begin(), deleted.end(), vbo.second) == deleted.end()) {
+					glDeleteBuffers(1, &vbo.second);
+					deleted.push_back(vbo.second);
+				}
+			}
+		}
+		glDeleteTextures(1, &textureID);
+		glDeleteProgram(programID);
+	}
+};
+
+// Draw models
+static void placeModel(Model &m, glm::mat4 vp, float x, float y, float z, float yaw, float scale) {
+	m.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(x, y, z))
+	              * glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f))
+	              * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+	m.render(vp);
+}
+
+// Place model on seabed
+static void placeOnSeabed(Model &m, glm::mat4 vp, float x, float z, float yaw, float scale, float sink) {
+	placeModel(m, vp, x, seabedHeight(x, z) - sink * m.size * scale, z, yaw, scale);
+}
+
+// Manta ray - skinned and animated GLTF model that hovers above the sea floor
 struct MantaRay {
 	//position from centre
 	glm::vec3 position;
@@ -1201,6 +1547,20 @@ int main(void)
 	Road road;
 	road.initialize(glm::vec3(0.0f, 0.01f, 0.0f), glm::vec3(TILE_SIZE * 0.5f, 1.0f, ROAD_HALF_WIDTH));
 
+	const float KIT_SCALE = 2.0f;
+	Model rockBig, rockSmall, seaArch, seaweedTall, seaweedBush, coralBranch, coralTube, chest, crab, jellyfish, bubbles;
+	rockBig.initialize("../final/assets/props/sea_rock_big/sea_rock_big.gltf", "sea_rock_big", KIT_SCALE);
+	rockSmall.initialize("../final/assets/props/sea_rock_small/sea_rock_small.gltf", "sea_rock_small", KIT_SCALE);
+	seaArch.initialize("../final/assets/props/sea_arch/sea_arch.gltf", "sea_arch", KIT_SCALE);
+	seaweedTall.initialize("../final/assets/props/seaweed_tall/seaweed_tall.gltf", "seaweed_tall", KIT_SCALE);
+	seaweedBush.initialize("../final/assets/props/seaweed_bush/seaweed_bush.gltf", "seaweed_bush", KIT_SCALE);
+	coralBranch.initialize("../final/assets/props/coral_branch/coral_branch.gltf", "coral_branch", KIT_SCALE);
+	coralTube.initialize("../final/assets/props/coral_tube/coral_tube.gltf", "coral_tube", KIT_SCALE);
+	chest.initialize("../final/assets/props/treasure_chest/treasure_chest.gltf", "treasure_chest", KIT_SCALE);
+	crab.initialize("../final/assets/props/crab/crab.gltf", "crab", KIT_SCALE);
+	jellyfish.initialize("../final/assets/props/jellyfish/jellyfish.gltf", "jellyfish", KIT_SCALE);
+	bubbles.initialize("../final/assets/props/bubbles/bubbles.gltf", "bubbles", KIT_SCALE);
+	
 	BusStop busStop;
 	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
 	
@@ -1286,8 +1646,40 @@ int main(void)
 			road.position = glm::vec3(i * TILE_SIZE, 0.01f, 0.0f);
 			road.render(vp);
 		}
-		//tile.render(vp);
-		//road.render(vp);
+		
+		// place objects on each tile, repeating objects through a has so the tiles stay
+		// the same on the infinite scale
+		for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
+			for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
+				int k = 0;
+				auto R = [&]() { return hash01(i, j, k++); };
+				auto randomX = [&]() { return (i + R() - 0.5f) * TILE_SIZE; };
+				auto randomZ = [&]() { return (j + R() - 0.5f) * TILE_SIZE; };
+				// keep road empty
+				const float clear = FLAT_HALF_WIDTH + 2.0f;
+				
+				// randomly place number of objects with random position, upright rotation and scale
+				// on each etile
+				auto scatter = [&](Model &m, int count, float minScale, float maxScale, float sink, float extraClear) {
+					for (int n = 0; n < count; ++n) {
+						float x = randomX(), z = randomZ(), yaw = R() * 6.2832f;
+						float scale = minScale + (maxScale - minScale) * R();
+						if (std::fabs(z) > clear + extraClear) placeOnSeabed(m, vp, x, z, yaw, scale, sink);
+					}
+				};
+				scatter(rockBig,     (int)(R() * 2.0f), 0.8f, 1.3f, 0.10f, 1.0f);
+				scatter(rockSmall,   (int)(R() * 4.0f), 0.7f, 1.5f, 0.10f, 0.0f);
+				// sink the seaweed, bush and branch into the ground
+				scatter(seaweedTall, 2 + (int)(R() * 5.0f), 0.5f, 1.8f, 0.09f, 0.0f);
+				scatter(seaweedBush, 1 + (int)(R() * 4.0f), 0.5f, 1.6f, 0.13f, 0.0f);
+				scatter(coralBranch, 1 + (int)(R() * 4.0f), 0.5f, 1.8f, 0.14f, 0.0f);
+				scatter(coralTube,   (int)(R() * 3.0f), 0.8f, 1.4f, 0.02f, 0.0f);
+				scatter(seaArch,     R() < 0.10f ? 1 : 0, 0.9f, 1.2f, 0.05f, 3.0f);
+				scatter(chest,       R() < 0.12f ? 1 : 0, 1.0f, 1.0f, 0.05f, 0.0f);
+				scatter(crab,        R() < 0.20f ? 1 : 0, 0.9f, 1.1f, 0.00f, 0.0f);
+			}
+		}
+		
 		busStop.render(vp);
 		
 		mantaAnimationTime += deltaTime * (1.0f + 1.5f * std::fabs(mantaSpeed) / mantaMaxSpeed);
@@ -1318,6 +1710,17 @@ int main(void)
 	tile.cleanup();
 	road.cleanup();
 	busStop.cleanup();
+	rockBig.cleanup();
+	rockSmall.cleanup();
+	seaArch.cleanup();
+	seaweedTall.cleanup();
+	seaweedBush.cleanup();
+	coralBranch.cleanup();
+	coralTube.cleanup();
+	chest.cleanup();
+	crab.cleanup();
+	jellyfish.cleanup();
+	bubbles.cleanup();
 	manta.cleanup();
 
 	// Close OpenGL window and terminate GLFW
