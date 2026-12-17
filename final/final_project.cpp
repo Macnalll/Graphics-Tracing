@@ -1677,6 +1677,32 @@ int main(void)
 				scatter(seaArch,     R() < 0.10f ? 1 : 0, 0.9f, 1.2f, 0.05f, 3.0f);
 				scatter(chest,       R() < 0.12f ? 1 : 0, 1.0f, 1.0f, 0.05f, 0.0f);
 				scatter(crab,        R() < 0.20f ? 1 : 0, 0.9f, 1.1f, 0.00f, 0.0f);
+
+				// bubble streams, moving up from the ground
+				int streams = (int)(R() * 3.0f);
+				for (int n = 0; n < streams; ++n) {
+					float x = randomX(), z = randomZ(), phase = R(), scale = 1.0f + 0.5f * R();
+					if (std::fabs(z) <= clear) continue;
+					const float riseSpeed = 0.8f, riseHeight = 6.0f;
+					float columnHeight = bubbles.size * scale;
+					float cycle = (riseHeight + columnHeight) / riseSpeed;
+					for (int copy = 0; copy < 2; ++copy) {
+						float t = std::fmod((float)currentTime / cycle + phase + 0.5f * copy, 1.0f);
+						float rise = t * (riseHeight + columnHeight) - columnHeight;
+						float fade = 1.0f - glm::smoothstep(0.8f, 1.0f, t);
+						float sway = 0.15f * std::sin((float)currentTime * 1.5f + 6.2832f * phase + copy);
+						if (fade > 0.01f)
+							placeModel(bubbles, vp, x + sway, seabedHeight(x, z) + rise, z, 6.2832f * phase, scale * fade);
+					}
+				}
+
+				// floating jellyfish
+				if (R() < 0.40f) {
+					float x = randomX(), z = randomZ(), yaw = R() * 6.2832f;
+					float height = 2.0f + 3.0f * R(), phase = R() * 6.2832f;
+					float y = seabedHeight(x, z) + height + 0.4f * std::sin((float)currentTime * 0.8f + phase);
+					if (std::fabs(z) > clear) placeModel(jellyfish, vp, x, y, z, yaw + 0.2f * (float)currentTime, 1.0f);
+				}
 			}
 		}
 		
