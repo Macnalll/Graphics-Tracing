@@ -2,9 +2,13 @@
 #include <GLFW/glfw3.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+#include <glm/gtc/quaternion.hpp>
 
+#define TINYGLTF_IMPLEMENTATION
 #define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <tiny_gltf.h>
 
 #include <render/shader.h>
 
@@ -13,6 +17,7 @@
 #include <iomanip>
 #include <sstream>
 #include <cmath>
+#include <algorithm>
 
 static GLFWwindow *window;
 static const int windowWidth = 1280;
@@ -31,6 +36,14 @@ static float cameraYaw = 0.0f;
 static float cameraPitch = -0.25f;
 static const float moveStep = 0.5f;
 static const float turnStep = 0.05f;
+
+static bool freeCamera = false;
+static bool resetRequested = false;
+static const float mantaMaxSpeed = 5.0f;
+static const float mantaTurnSpeed = 1.6f;
+static const float mantaClimbSpeed = 2.0f;
+static const float followDistance = 8.0f;
+static const float followHeight = 3.0f;
 
 static const float TILE_SIZE = 16.0f;
 static const int TILE_RADIUS = 3;
@@ -157,6 +170,7 @@ struct SeabedTile {
 
 	void render(glm::mat4 cameraMatrix) {
 		glUseProgram(programID);
+		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
 		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
@@ -301,6 +315,7 @@ struct Road {
 
 	void render(glm::mat4 cameraMatrix) {
 		glUseProgram(programID);
+		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
 		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
@@ -349,6 +364,781 @@ struct Road {
 	}
 };
 
+struct BusStop {
+	glm::vec3 position;
+	float rotationY;
+	
+	std::vector<GLfloat> vertex_buffer_data;
+	std::vector<GLfloat> color_buffer_data;
+	std::vector<GLfloat> uv_buffer_data;
+	std::vector<GLuint> index_buffer_data;
+
+	// OpenGL buffers
+	GLuint vertexArrayID;
+	GLuint vertexBufferID;
+	GLuint colorBufferID;
+	GLuint uvBufferID;
+	GLuint indexBufferID;
+	GLuint textureID;
+
+	// Shader variable IDs
+	GLuint mvpMatrixID;
+	GLuint modelMatrixID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
+	GLuint textureSamplerID;
+	GLuint programID;
+
+	// Adds one triangle, ordered anticlockwise when seen from the outward side
+	void addTriangle(glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 outward, glm::vec3 color) {
+		if (glm::dot(glm::cross(b - a, c - a), outward) < 0.0f) std::swap(b, c);
+
+		GLuint first = (GLuint)(vertex_buffer_data.size() / 3);
+		glm::vec3 corners[3] = { a, b, c };
+		for (int i = 0; i < 3; ++i) {
+			vertex_buffer_data.insert(vertex_buffer_data.end(), { corners[i].x, corners[i].y, corners[i].z });
+			color_buffer_data.insert(color_buffer_data.end(), { color.r, color.g, color.b });
+			uv_buffer_data.insert(uv_buffer_data.end(), { 0.0f, 0.0f });
+			index_buffer_data.push_back(first + i);
+		}
+	}
+
+	// Box with centre c and half-size h
+	void addBox(glm::vec3 c, glm::vec3 h, glm::vec3 color) {
+		for (int axis = 0; axis < 3; ++axis) {
+			for (int side = -1; side <= 1; side += 2) {
+				glm::vec3 n(0.0f);
+				n[axis] = (float)side;
+				int u = (axis + 1) % 3, v = (axis + 2) % 3;
+				glm::vec3 p[4];
+				for (int k = 0; k < 4; ++k) {
+					glm::vec3 q = n;
+					q[u] = (k == 1 || k == 2) ? 1.0f : -1.0f;
+					q[v] = (k >= 2) ? 1.0f : -1.0f;
+					p[k] = c + q * h;
+				}
+				addTriangle(p[0], p[1], p[2], n, color);
+				addTriangle(p[0], p[2], p[3], n, color);
+			}
+		}
+	}
+
+	// Poles
+	void addCylinder(glm::vec3 base, float height, float radius, glm::vec3 color) {
+		const int segments = 12;
+		glm::vec3 top = base + glm::vec3(0.0f, height, 0.0f);
+		for (int i = 0; i < segments; ++i) {
+			float a0 = 2.0f * 3.14159265f * i / segments, a1 = 2.0f * 3.14159265f * (i + 1) / segments;
+			glm::vec3 r0(std::cos(a0) * radius, 0.0f, std::sin(a0) * radius);
+			glm::vec3 r1(std::cos(a1) * radius, 0.0f, std::sin(a1) * radius);
+			glm::vec3 outward = glm::normalize(r0 + r1);
+			addTriangle(base + r0, base + r1, top + r1, outward, color);
+			addTriangle(base + r0, top + r1, top + r0, outward, color);
+			addTriangle(top, top + r0, top + r1, glm::vec3(0, 1, 0), color);
+		}
+	}
+
+	void initialize(glm::vec3 position, float rotationY) {
+		this->position = position;
+		this->rotationY = rotationY;
+
+		// Create parts
+		glm::vec3 metal(0.45f, 0.47f, 0.5f), roof(0.15f, 0.35f, 0.45f), glass(0.55f, 0.75f, 0.8f);
+		glm::vec3 wood(0.45f, 0.3f, 0.18f), signRed(0.85f, 0.1f, 0.1f), white(1.0f, 1.0f, 1.0f);
+
+		// shelter posts
+		addCylinder(glm::vec3(-1.1f, 0.0f, -0.5f), 2.4f, 0.05f, metal); 
+		addCylinder(glm::vec3(1.1f, 0.0f, -0.5f), 2.4f, 0.05f, metal);
+		addBox(glm::vec3(0.0f, 2.45f, -0.2f), glm::vec3(1.3f, 0.05f, 0.6f), roof);
+		// back glass, for path tracing
+		addBox(glm::vec3(0.0f, 1.35f, -0.55f), glm::vec3(1.1f, 0.95f, 0.02f), glass);
+		// bench
+		addBox(glm::vec3(0.0f, 0.45f, -0.25f), glm::vec3(0.9f, 0.05f, 0.2f), wood);
+		addBox(glm::vec3(0.0f, 0.2f, -0.25f), glm::vec3(0.05f, 0.2f, 0.15f), metal);
+		// sign
+		addCylinder(glm::vec3(1.8f, 0.0f, 0.4f), 3.2f, 0.06f, metal);
+		addBox(glm::vec3(1.8f, 3.35f, 0.4f), glm::vec3(0.08f, 0.42f, 0.42f), signRed);
+		addBox(glm::vec3(1.885f, 3.35f, 0.4f), glm::vec3(0.005f, 0.1f, 0.27f), white);
+		addBox(glm::vec3(1.715f, 3.35f, 0.4f), glm::vec3(0.005f, 0.1f, 0.27f), white);
+
+		// Create array and buffer objects
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, vertex_buffer_data.size() * sizeof(GLfloat), vertex_buffer_data.data(), GL_STATIC_DRAW);
+
+		glGenBuffers(1, &colorBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glBufferData(GL_ARRAY_BUFFER, color_buffer_data.size() * sizeof(GLfloat), color_buffer_data.data(), GL_STATIC_DRAW);
+
+		glGenBuffers(1, &uvBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
+		glBufferData(GL_ARRAY_BUFFER, uv_buffer_data.size() * sizeof(GLfloat), uv_buffer_data.data(), GL_STATIC_DRAW);
+
+		glGenBuffers(1, &indexBufferID);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLuint), index_buffer_data.data(), GL_STATIC_DRAW);
+
+		programID = LoadShadersFromFile("../final/shader/tile.vert", "../final/shader/tile.frag");
+		if (programID == 0) {
+			std::cerr << "Failed to load shaders." << std::endl;
+		}
+
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
+		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		
+		GLubyte whitePixel[4] = { 255, 255, 255, 255 };
+		glGenTextures(1, &textureID);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	}
+
+	void render(glm::mat4 cameraMatrix) {
+		glUseProgram(programID);
+		glBindVertexArray(vertexArrayID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glEnableVertexAttribArray(1);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glEnableVertexAttribArray(2);
+		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
+		glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+
+		glm::mat4 modelMatrix = glm::mat4(1.0f);
+		modelMatrix = glm::translate(modelMatrix, position);
+		modelMatrix = glm::rotate(modelMatrix, rotationY, glm::vec3(0.0f, 1.0f, 0.0f));
+
+		glm::mat4 mvp = cameraMatrix * modelMatrix;
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
+
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 0);
+
+		glDrawElements(GL_TRIANGLES, (GLsizei)index_buffer_data.size(), GL_UNSIGNED_INT, (void *)0);
+
+		glDisableVertexAttribArray(0);
+		glDisableVertexAttribArray(1);
+		glDisableVertexAttribArray(2);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteBuffers(1, &colorBufferID);
+		glDeleteBuffers(1, &uvBufferID);
+		glDeleteBuffers(1, &indexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteTextures(1, &textureID);
+		glDeleteProgram(programID);
+	}
+};
+
+
+// Manta ray - skinned and animated GLTF model that hovers above the sea floor
+#define BUFFER_OFFSET(i) ((char *)NULL + (i))
+
+struct MantaRay {
+	//position from centre
+	glm::vec3 position;
+	float rotationY;
+	float scale;
+	// turn angle
+	float bank = 0.0f;
+
+	// Shader variable IDs
+	GLuint mvpMatrixID;
+	GLuint jointMatricesID;
+	GLuint programID;
+	GLuint modelMatrixID;
+	GLuint baseColorID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
+
+	tinygltf::Model model;
+
+	// Each VAO corresponds to each mesh primitive in the GLTF model
+	struct PrimitiveObject {
+		GLuint vao;
+		std::map<int, GLuint> vbos;
+	};
+	std::vector<PrimitiveObject> primitiveObjects;
+
+	// Skinning
+	struct SkinObject {
+		// Transforms the geometry into the space of the respective joint
+		std::vector<glm::mat4> inverseBindMatrices;
+
+		// Transforms the geometry following the movement of the joints
+		std::vector<glm::mat4> globalJointTransforms;
+
+		// Combined transforms
+		std::vector<glm::mat4> jointMatrices;
+	};
+	std::vector<SkinObject> skinObjects;
+
+	// Animation
+	struct SamplerObject {
+		std::vector<float> input;
+		std::vector<glm::vec4> output;
+		int interpolation;
+	};
+	struct AnimationObject {
+		std::vector<SamplerObject> samplers;	// Animation data
+	};
+	std::vector<AnimationObject> animationObjects;
+
+	glm::mat4 getNodeTransform(const tinygltf::Node& node) {
+		glm::mat4 transform(1.0f);
+
+		if (node.matrix.size() == 16) {
+			for (int i = 0; i < 16; ++i) transform[i / 4][i % 4] = (float)node.matrix[i];
+		} else {
+			if (node.translation.size() == 3) {
+				transform = glm::translate(transform, glm::vec3(node.translation[0], node.translation[1], node.translation[2]));
+			}
+			if (node.rotation.size() == 4) {
+				glm::quat q((float)node.rotation[3], (float)node.rotation[0], (float)node.rotation[1], (float)node.rotation[2]);
+				transform *= glm::mat4_cast(q);
+			}
+			if (node.scale.size() == 3) {
+				transform = glm::scale(transform, glm::vec3(node.scale[0], node.scale[1], node.scale[2]));
+			}
+		}
+		return transform;
+	}
+
+	void computeLocalNodeTransform(const tinygltf::Model& model,
+		int nodeIndex,
+		std::vector<glm::mat4> &localTransforms)
+	{
+		const tinygltf::Node &node = model.nodes[nodeIndex];
+		localTransforms[nodeIndex] = getNodeTransform(node);
+		for (int childIndex : node.children) {
+			computeLocalNodeTransform(model, childIndex, localTransforms);
+		}
+	}
+
+	void computeGlobalNodeTransform(const tinygltf::Model& model,
+		const std::vector<glm::mat4> &localTransforms,
+		int nodeIndex, const glm::mat4& parentTransform,
+		std::vector<glm::mat4> &globalTransforms)
+	{
+		globalTransforms[nodeIndex] = parentTransform * localTransforms[nodeIndex];
+		const tinygltf::Node &node = model.nodes[nodeIndex];
+		for (int childIndex : node.children) {
+			computeGlobalNodeTransform(model, localTransforms, childIndex,
+				globalTransforms[nodeIndex], globalTransforms);
+		}
+	}
+
+	std::vector<SkinObject> prepareSkinning(const tinygltf::Model &model) {
+		std::vector<SkinObject> skinObjects;
+
+		// In our Blender exporter, the default number of joints that may influence a vertex is set to 4, just for convenient implementation in shaders.
+
+		for (size_t i = 0; i < model.skins.size(); i++) {
+			SkinObject skinObject;
+
+			const tinygltf::Skin &skin = model.skins[i];
+
+			// Read inverseBindMatrices
+			const tinygltf::Accessor &accessor = model.accessors[skin.inverseBindMatrices];
+			assert(accessor.type == TINYGLTF_TYPE_MAT4);
+			const tinygltf::BufferView &bufferView = model.bufferViews[accessor.bufferView];
+			const tinygltf::Buffer &buffer = model.buffers[bufferView.buffer];
+			const float *ptr = reinterpret_cast<const float *>(
+				buffer.data.data() + accessor.byteOffset + bufferView.byteOffset);
+
+			skinObject.inverseBindMatrices.resize(accessor.count);
+			for (size_t j = 0; j < accessor.count; j++) {
+				float m[16];
+				memcpy(m, ptr + j * 16, 16 * sizeof(float));
+				skinObject.inverseBindMatrices[j] = glm::make_mat4(m);
+			}
+
+			assert(skin.joints.size() == accessor.count);
+
+			skinObject.globalJointTransforms.resize(skin.joints.size());
+			skinObject.jointMatrices.resize(skin.joints.size());
+
+			// Compute joint matrices for the rest pose
+			// start from the root nodes rather than skin.joints[0]
+			std::vector<glm::mat4> localNodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			std::vector<glm::mat4> globalNodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			for (int rootNodeIndex : model.scenes[model.defaultScene].nodes) {
+				computeLocalNodeTransform(model, rootNodeIndex, localNodeTransforms);
+				computeGlobalNodeTransform(model, localNodeTransforms, rootNodeIndex,
+					glm::mat4(1.0f), globalNodeTransforms);
+			}
+
+			for (size_t j = 0; j < skin.joints.size(); ++j) {
+				int jointNodeIndex = skin.joints[j];
+				skinObject.globalJointTransforms[j] = globalNodeTransforms[jointNodeIndex];
+				skinObject.jointMatrices[j] =
+					skinObject.globalJointTransforms[j] * skinObject.inverseBindMatrices[j];
+			}
+
+			skinObjects.push_back(skinObject);
+		}
+		return skinObjects;
+	}
+
+	int findKeyframeIndex(const std::vector<float>& times, float animationTime)
+	{
+		int left = 0;
+		int right = (int)times.size() - 1;
+
+		while (left <= right) {
+			int mid = (left + right) / 2;
+
+			if (mid + 1 < (int)times.size() && times[mid] <= animationTime && animationTime < times[mid + 1]) {
+				return mid;
+			}
+			else if (times[mid] > animationTime) {
+				right = mid - 1;
+			}
+			else { // animationTime >= times[mid + 1]
+				left = mid + 1;
+			}
+		}
+
+		// Target not found
+		return (int)times.size() - 2;
+	}
+
+	std::vector<AnimationObject> prepareAnimation(const tinygltf::Model &model)
+	{
+		std::vector<AnimationObject> animationObjects;
+		for (const auto &anim : model.animations) {
+			AnimationObject animationObject;
+
+			for (const auto &sampler : anim.samplers) {
+				SamplerObject samplerObject;
+
+				const tinygltf::Accessor &inputAccessor = model.accessors[sampler.input];
+				const tinygltf::BufferView &inputBufferView = model.bufferViews[inputAccessor.bufferView];
+				const tinygltf::Buffer &inputBuffer = model.buffers[inputBufferView.buffer];
+
+				assert(inputAccessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT);
+				assert(inputAccessor.type == TINYGLTF_TYPE_SCALAR);
+
+				// Input (time) values
+				samplerObject.input.resize(inputAccessor.count);
+
+				const unsigned char *inputPtr = &inputBuffer.data[inputBufferView.byteOffset + inputAccessor.byteOffset];
+
+				// Read input (time) values
+				int stride = inputAccessor.ByteStride(inputBufferView);
+				for (size_t i = 0; i < inputAccessor.count; ++i) {
+					samplerObject.input[i] = *reinterpret_cast<const float*>(inputPtr + i * stride);
+				}
+
+				const tinygltf::Accessor &outputAccessor = model.accessors[sampler.output];
+				const tinygltf::BufferView &outputBufferView = model.bufferViews[outputAccessor.bufferView];
+				const tinygltf::Buffer &outputBuffer = model.buffers[outputBufferView.buffer];
+
+				assert(outputAccessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT);
+
+				const unsigned char *outputPtr = &outputBuffer.data[outputBufferView.byteOffset + outputAccessor.byteOffset];
+
+				// Output values
+				samplerObject.output.resize(outputAccessor.count);
+
+				for (size_t i = 0; i < outputAccessor.count; ++i) {
+
+					if (outputAccessor.type == TINYGLTF_TYPE_VEC3) {
+						memcpy(&samplerObject.output[i], outputPtr + i * 3 * sizeof(float), 3 * sizeof(float));
+					} else if (outputAccessor.type == TINYGLTF_TYPE_VEC4) {
+						memcpy(&samplerObject.output[i], outputPtr + i * 4 * sizeof(float), 4 * sizeof(float));
+					} else {
+						std::cout << "Unsupport accessor type ..." << std::endl;
+					}
+
+				}
+
+				animationObject.samplers.push_back(samplerObject);
+			}
+
+			animationObjects.push_back(animationObject);
+		}
+		return animationObjects;
+	}
+
+	void updateAnimation(
+		const tinygltf::Model &model,
+		const tinygltf::Animation &anim,
+		const AnimationObject &animationObject,
+		float time,
+		std::vector<glm::mat4> &nodeTransforms)
+	{
+		// one loop length for the whole animation, so every channel wraps together
+		float duration = 0.0f;
+		for (const auto &s : animationObject.samplers)
+			if (!s.input.empty()) duration = std::max(duration, s.input.back());
+		float animationTime = fmod(time, duration);
+
+		// accumulate transforms of multiple channels
+		for (const auto &channel : anim.channels) {
+
+			int targetNodeIndex = channel.target_node;
+			const auto &sampler = anim.samplers[channel.sampler];
+
+			// Keyframe times for the channel
+			const std::vector<float> &times = animationObject.samplers[channel.sampler].input;
+			const std::vector<glm::vec4> &values = animationObject.samplers[channel.sampler].output;
+
+			// Find keyframe for getting animation data
+			int keyframeIndex, nextKeyframeIndex;
+			float t = 0.0f;
+			if (animationTime <= times.front()) {
+				keyframeIndex = nextKeyframeIndex = 0;
+			} else if (animationTime >= times.back()) {
+				keyframeIndex = nextKeyframeIndex = (int)times.size() - 1;
+			} else {
+				keyframeIndex = findKeyframeIndex(times, animationTime);
+				nextKeyframeIndex = keyframeIndex + 1;
+				float dt = times[nextKeyframeIndex] - times[keyframeIndex];
+				if (dt > 0.0f) t = (animationTime - times[keyframeIndex]) / dt;
+			}
+			(void)sampler;
+
+			// Interpolation for smooth animation
+			if (channel.target_path == "translation") {
+				glm::vec3 translation0 = glm::vec3(values[keyframeIndex]);
+				glm::vec3 translation1 = glm::vec3(values[nextKeyframeIndex]);
+
+				glm::vec3 translation = glm::mix(translation0, translation1, t);
+				nodeTransforms[targetNodeIndex] = glm::translate(nodeTransforms[targetNodeIndex], translation);
+			} else if (channel.target_path == "rotation") {
+				const glm::vec4 &r0 = values[keyframeIndex], &r1 = values[nextKeyframeIndex];
+				glm::quat rotation0(r0.w, r0.x, r0.y, r0.z);   // glTF stores x, y, z, w
+				glm::quat rotation1(r1.w, r1.x, r1.y, r1.z);
+
+				glm::quat rotation = glm::normalize(glm::slerp(rotation0, rotation1, t));
+				nodeTransforms[targetNodeIndex] *= glm::mat4_cast(rotation);
+			} else if (channel.target_path == "scale") {
+				glm::vec3 scale0 = glm::vec3(values[keyframeIndex]);
+				glm::vec3 scale1 = glm::vec3(values[nextKeyframeIndex]);
+
+				glm::vec3 scale = glm::mix(scale0, scale1, t);
+				nodeTransforms[targetNodeIndex] = glm::scale(nodeTransforms[targetNodeIndex], scale);
+			}
+		}
+	}
+
+	void updateSkinning(const std::vector<glm::mat4> &nodeTransforms) {
+		
+		// Recompute joint matrices
+		for (size_t i = 0; i < skinObjects.size() && i < model.skins.size(); ++i) {
+			const tinygltf::Skin &skin = model.skins[i];
+			SkinObject &skinObject = skinObjects[i];
+
+			for (size_t j = 0; j < skin.joints.size(); ++j) {
+				int jointNodeIndex = skin.joints[j];
+				skinObject.globalJointTransforms[j] = nodeTransforms[jointNodeIndex];
+				skinObject.jointMatrices[j] =
+					skinObject.globalJointTransforms[j] * skinObject.inverseBindMatrices[j];
+			}
+		}
+	}
+
+	void update(float time) {
+
+		if (model.animations.size() > 0 && model.skins.size() > 0) {
+			const tinygltf::Animation &animation = model.animations[0];
+			const AnimationObject &animationObject = animationObjects[0];
+			
+			std::vector<bool> animated(model.nodes.size(), false);
+			for (const auto &channel : animation.channels) animated[channel.target_node] = true;
+			std::vector<glm::mat4> nodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			for (size_t i = 0; i < model.nodes.size(); ++i)
+				if (!animated[i]) nodeTransforms[i] = getNodeTransform(model.nodes[i]);
+			updateAnimation(model, animation, animationObject, time, nodeTransforms);
+			
+			std::vector<glm::mat4> globalTransforms(model.nodes.size(), glm::mat4(1.0f));
+			for (int rootNodeIndex : model.scenes[model.defaultScene].nodes) {
+				computeGlobalNodeTransform(model, nodeTransforms, rootNodeIndex,
+					glm::mat4(1.0f), globalTransforms);
+			}
+
+			updateSkinning(globalTransforms);
+		}
+	}
+
+	bool loadModel(tinygltf::Model &model, const char *filename) {
+		tinygltf::TinyGLTF loader;
+		std::string err;
+		std::string warn;
+
+		bool res = loader.LoadASCIIFromFile(&model, &err, &warn, filename);
+		if (!warn.empty()) {
+			std::cout << "WARN: " << warn << std::endl;
+		}
+
+		if (!err.empty()) {
+			std::cout << "ERR: " << err << std::endl;
+		}
+
+		if (!res)
+			std::cout << "Failed to load glTF: " << filename << std::endl;
+		else
+			std::cout << "Loaded glTF: " << filename << std::endl;
+
+		return res;
+	}
+
+	void initialize(glm::vec3 position, float rotationY, float scale) {
+		// manta placement
+		this->position = position;
+		this->rotationY = rotationY;
+		this->scale = scale;
+
+		// Modify your path if needed
+		if (!loadModel(model, "../final/assets/manta/Manta_ray.gltf")) {
+			return;
+		}
+
+		// Prepare buffers for rendering
+		primitiveObjects = bindModel(model);
+
+		// Prepare joint matrices
+		skinObjects = prepareSkinning(model);
+
+		// Prepare animation data
+		animationObjects = prepareAnimation(model);
+
+		// Create and compile our GLSL program from the shaders
+		programID = LoadShadersFromFile("../final/shader/manta.vert", "../final/shader/manta.frag");
+		if (programID == 0)
+		{
+			std::cerr << "Failed to load shaders." << std::endl;
+		}
+
+		// Get a handle for GLSL variables
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		jointMatricesID = glGetUniformLocation(programID, "jointMatrices");
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		baseColorID = glGetUniformLocation(programID, "baseColor");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
+	}
+
+	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects,
+				tinygltf::Model &model, tinygltf::Mesh &mesh) {
+
+		std::map<int, GLuint> vbos;
+		for (size_t i = 0; i < model.bufferViews.size(); ++i) {
+			const tinygltf::BufferView &bufferView = model.bufferViews[i];
+
+			int target = bufferView.target;
+
+			if (bufferView.target == 0) {
+				// The bufferView with target == 0 in our model refers to 
+				// the skinning weights, for 25 joints, each 4x4 matrix (16 floats), totaling to 400 floats or 1600 bytes. 
+				// So it is considered safe to skip the warning.
+				//std::cout << "WARN: bufferView.target is zero" << std::endl;
+				continue;
+			}
+
+			const tinygltf::Buffer &buffer = model.buffers[bufferView.buffer];
+			GLuint vbo;
+			glGenBuffers(1, &vbo);
+			glBindBuffer(target, vbo);
+			glBufferData(target, bufferView.byteLength,
+						&buffer.data.at(0) + bufferView.byteOffset, GL_STATIC_DRAW);
+
+			vbos[i] = vbo;
+		}
+
+		// Each mesh can contain several primitives (or parts), each we need to
+		// bind to an OpenGL vertex array object
+		for (size_t i = 0; i < mesh.primitives.size(); ++i) {
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+			tinygltf::Accessor indexAccessor = model.accessors[primitive.indices];
+
+			GLuint vao;
+			glGenVertexArrays(1, &vao);
+			glBindVertexArray(vao);
+
+			for (auto &attrib : primitive.attributes) {
+				tinygltf::Accessor accessor = model.accessors[attrib.second];
+				int byteStride =
+					accessor.ByteStride(model.bufferViews[accessor.bufferView]);
+				glBindBuffer(GL_ARRAY_BUFFER, vbos[accessor.bufferView]);
+
+				int size = 1;
+				if (accessor.type != TINYGLTF_TYPE_SCALAR) {
+					size = accessor.type;
+				}
+
+				int vaa = -1;
+				if (attrib.first.compare("POSITION") == 0) vaa = 0;
+				if (attrib.first.compare("NORMAL") == 0) vaa = 1;
+				if (attrib.first.compare("TEXCOORD_0") == 0) vaa = 2;
+				if (attrib.first.compare("JOINTS_0") == 0) vaa = 3;
+				if (attrib.first.compare("WEIGHTS_0") == 0) vaa = 4;
+				if (vaa > -1) {
+					glEnableVertexAttribArray(vaa);
+					glVertexAttribPointer(vaa, size, accessor.componentType,
+										accessor.normalized ? GL_TRUE : GL_FALSE,
+										byteStride, BUFFER_OFFSET(accessor.byteOffset));
+				} else {
+					std::cout << "vaa missing: " << attrib.first << std::endl;
+				}
+			}
+
+			// Record VAO for later use
+			PrimitiveObject primitiveObject;
+			primitiveObject.vao = vao;
+			primitiveObject.vbos = vbos;
+			primitiveObjects.push_back(primitiveObject);
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void bindModelNodes(std::vector<PrimitiveObject> &primitiveObjects,
+						tinygltf::Model &model,
+						tinygltf::Node &node) {
+		// Bind buffers for the current mesh at the node
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			bindMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+
+		// Recursive into children nodes
+		for (size_t i = 0; i < node.children.size(); i++) {
+			assert((node.children[i] >= 0) && (node.children[i] < (int)model.nodes.size()));
+			bindModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	std::vector<PrimitiveObject> bindModel(tinygltf::Model &model) {
+		std::vector<PrimitiveObject> primitiveObjects;
+
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (size_t i = 0; i < scene.nodes.size(); ++i) {
+			assert((scene.nodes[i] >= 0) && (scene.nodes[i] < (int)model.nodes.size()));
+			bindModelNodes(primitiveObjects, model, model.nodes[scene.nodes[i]]);
+		}
+
+		return primitiveObjects;
+	}
+
+	void drawMesh(const std::vector<PrimitiveObject> &primitiveObjects,
+				tinygltf::Model &model, tinygltf::Mesh &mesh) {
+
+		for (size_t i = 0; i < mesh.primitives.size(); ++i)
+		{
+			GLuint vao = primitiveObjects[i].vao;
+			std::map<int, GLuint> vbos = primitiveObjects[i].vbos;
+
+			glBindVertexArray(vao);
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+			tinygltf::Accessor indexAccessor = model.accessors[primitive.indices];
+
+			// Manta colour conversion to display value rather than GLTF
+			glm::vec3 baseColor(1.0f);
+			if (primitive.material >= 0) {
+				const std::vector<double> &f = model.materials[primitive.material].pbrMetallicRoughness.baseColorFactor;
+				baseColor = glm::pow(glm::vec3((float)f[0], (float)f[1], (float)f[2]), glm::vec3(1.0f / 2.2f));
+			}
+			glUniform3fv(baseColorID, 1, &baseColor[0]);
+
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbos.at(indexAccessor.bufferView));
+
+			glDrawElements(primitive.mode, (GLsizei)indexAccessor.count,
+						indexAccessor.componentType,
+						BUFFER_OFFSET(indexAccessor.byteOffset));
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void drawModelNodes(const std::vector<PrimitiveObject>& primitiveObjects,
+						tinygltf::Model &model, tinygltf::Node &node) {
+		// Draw the mesh at the node, and recursively do so for children nodes
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			drawMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+		for (size_t i = 0; i < node.children.size(); i++) {
+			drawModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	void drawModel(const std::vector<PrimitiveObject>& primitiveObjects,
+				tinygltf::Model &model) {
+		// Draw all nodes
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (size_t i = 0; i < scene.nodes.size(); ++i) {
+			drawModelNodes(primitiveObjects, model, model.nodes[scene.nodes[i]]);
+		}
+	}
+
+	void render(glm::mat4 cameraMatrix, float time) {
+		glUseProgram(programID);
+		
+		// manta movements
+		glm::vec3 hover = position + glm::vec3(0.0f, 0.15f * std::sin(time * 1.2f), 0.0f);
+		glm::mat4 modelMatrix = glm::mat4(1.0f);
+		modelMatrix = glm::translate(modelMatrix, hover);
+		modelMatrix = glm::rotate(modelMatrix, rotationY + 0.08f * std::sin(time * 0.5f), glm::vec3(0.0f, 1.0f, 0.0f));
+		modelMatrix = glm::rotate(modelMatrix, bank, glm::vec3(0.0f, 0.0f, 1.0f));
+		modelMatrix = glm::scale(modelMatrix, glm::vec3(scale));
+
+		// Set camera
+		glm::mat4 mvp = cameraMatrix * modelMatrix;
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+
+		// Set animation data for linear blend skinning in shader
+		if (!skinObjects.empty()) {
+			const std::vector<glm::mat4> &jointMatrices = skinObjects[0].jointMatrices;
+			glUniformMatrix4fv(jointMatricesID, (GLsizei)jointMatrices.size(), GL_FALSE,
+				glm::value_ptr(jointMatrices[0]));
+		}
+
+		// Fog data
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
+
+		// Draw the GLTF model
+		glDisable(GL_CULL_FACE);
+		drawModel(primitiveObjects, model);
+		glEnable(GL_CULL_FACE);
+	}
+
+	void cleanup() {
+		for (const PrimitiveObject &primitiveObject : primitiveObjects) {
+			glDeleteVertexArrays(1, &primitiveObject.vao);
+		}
+		// delete all primitives
+		if (!primitiveObjects.empty()) {
+			for (const auto &vbo : primitiveObjects[0].vbos) glDeleteBuffers(1, &vbo.second);
+		}
+		glDeleteProgram(programID);
+	}
+};
+
 int main(void)
 {
 	// Initialise GLFW
@@ -385,25 +1175,38 @@ int main(void)
 		return -1;
 	}
 
-	// Background: open water
+	// open water background
 	glClearColor(waterColor.r, waterColor.g, waterColor.b, 0.0f);
 
 	glEnable(GL_DEPTH_TEST);
 	glEnable(GL_CULL_FACE);
 
-	// Create the scene: one 16 m x 16 m tile with a road along x through its centre
+	// create the scene with repeating tiles
 	SeabedTile tile;
 	tile.initialize(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(TILE_SIZE * 0.5f, 1.0f, TILE_SIZE * 0.5f));
 
 	Road road;
 	road.initialize(glm::vec3(0.0f, 0.01f, 0.0f), glm::vec3(TILE_SIZE * 0.5f, 1.0f, ROAD_HALF_WIDTH));
 
+	BusStop busStop;
+	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
+	
+	const glm::vec3 mantaStart(5.0f, 1.5f, 8.0f);
+	const float mantaStartYaw = -1.5708f;
+	MantaRay manta;
+	manta.initialize(mantaStart, mantaStartYaw, 0.3f);
+	float mantaSpeed = 0.0f;
+	float mantaAnimationTime = 0.0f;
+	
 	// Camera setup
-	updateLookat();
+	glm::vec3 mantaForward(std::sin(mantaStartYaw), 0.0f, std::cos(mantaStartYaw));
+	eye_center = mantaStart - mantaForward * followDistance + glm::vec3(0.0f, followHeight, 0.0f);
+	lookat = mantaStart + glm::vec3(0.0f, 0.5f, 0.0f);
 	glm::mat4 viewMatrix, projectionMatrix;
 	projectionMatrix = glm::perspective(glm::radians(FoV), (float)windowWidth / windowHeight, zNear, zFar);
 
-	std::cout << "Up/Down: move forwards/backwards, Left/Right: turn, R: reset camera, Esc: quit" << std::endl;
+	std::cout << "Manta: Up/Down swim forwards/backwards, Left/Right turn, W/S rise/sink\n"
+			  << "C: free camera on/off (arrow keys then move the camera), R: reset, Esc: quit" << std::endl;
 
 	// Time and frame rate tracking (lab 4)
 	static double lastTime = glfwGetTime();
@@ -418,6 +1221,41 @@ int main(void)
 
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+		if (resetRequested) {
+			resetRequested = false;
+			manta.position = mantaStart;
+			manta.rotationY = mantaStartYaw;
+			manta.bank = 0.0f;
+			mantaSpeed = 0.0f;
+		}
+
+		// Manta controls
+		float turnInput = 0.0f, moveInput = 0.0f, climbInput = 0.0f;
+		if (!freeCamera) {
+			if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) turnInput += 1.0f;
+			if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) turnInput -= 1.0f;
+			if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) moveInput += 1.0f;
+			if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) moveInput -= 0.5f;
+			if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) climbInput += 1.0f;
+			if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) climbInput -= 1.0f;
+		}
+		// no instant stop
+		float ease = std::min(1.0f, deltaTime * 3.0f);
+		mantaSpeed += (moveInput * mantaMaxSpeed - mantaSpeed) * ease;
+		manta.rotationY += turnInput * mantaTurnSpeed * deltaTime;
+		manta.bank += (-turnInput * 0.35f - manta.bank) * ease;
+		mantaForward = glm::vec3(std::sin(manta.rotationY), 0.0f, std::cos(manta.rotationY));
+		manta.position += mantaForward * mantaSpeed * deltaTime;
+		manta.position.y = glm::clamp(manta.position.y + climbInput * mantaClimbSpeed * deltaTime, 0.8f, 8.0f);
+
+		// camera does not follow movement directly, eases into movement instead
+		if (!freeCamera) {
+			glm::vec3 target = manta.position - mantaForward * followDistance + glm::vec3(0.0f, followHeight, 0.0f);
+			eye_center += (target - eye_center) * std::min(1.0f, deltaTime * 4.0f);
+			eye_center.y = std::max(eye_center.y, 0.5f);
+			lookat = manta.position + mantaForward * 2.0f + glm::vec3(0.0f, 0.5f, 0.0f);
+		}
+		
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 		
@@ -435,6 +1273,11 @@ int main(void)
 		}
 		//tile.render(vp);
 		//road.render(vp);
+		busStop.render(vp);
+		
+		mantaAnimationTime += deltaTime * (1.0f + 1.5f * std::fabs(mantaSpeed) / mantaMaxSpeed);
+		manta.update(mantaAnimationTime);
+		manta.render(vp, (float)currentTime);
 
 		// FPS tracking
 		frames++;
@@ -459,6 +1302,8 @@ int main(void)
 	// Clean up
 	tile.cleanup();
 	road.cleanup();
+	busStop.cleanup();
+	manta.cleanup();
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
@@ -472,6 +1317,28 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
 	glm::vec3 forward(std::sin(cameraYaw), 0.0f, std::cos(cameraYaw));
 
+	if (key == GLFW_KEY_C && action == GLFW_PRESS)
+	{
+		freeCamera = !freeCamera;
+		if (freeCamera)
+		{
+			glm::vec3 d = glm::normalize(lookat - eye_center);
+			cameraYaw = std::atan2(d.x, d.y);
+			cameraPitch = std::asin(d.y);
+		}
+		std::cout << (freeCamera ? "free camera" : "following manta") << std::endl;
+	}
+	if (key == GLFW_KEY_R && action == GLFW_PRESS)
+	{
+		resetRequested = true;
+		freeCamera = false;
+	}
+	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
+		glfwSetWindowShouldClose(window, GL_TRUE);
+
+	// arrow keys move the camera only in free-camera mode
+	if (!freeCamera) return;
+	
 	if (key == GLFW_KEY_UP && pressed)
 	{
 		eye_center += forward * moveStep;
@@ -488,14 +1355,5 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	{
 		cameraYaw -= turnStep;
 	}
-	if (key == GLFW_KEY_R && action == GLFW_PRESS)
-	{
-		eye_center = glm::vec3(0.0f, 4.0f, -14.0f);
-		cameraYaw = 0.0f;
-		cameraPitch = -0.25f;
-	}
 	updateLookat();
-
-	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
-		glfwSetWindowShouldClose(window, GL_TRUE);
 }
