@@ -66,6 +66,22 @@ static const float shadowDepthRange = 60.0f;
 static GLuint shadowFBO = 0;
 static GLuint shadowTexture = 0;
 
+// Screen space post processing (bloom and SSAO)
+static int screenWidth, screenHeight;
+static GLuint sceneFBO = 0;
+static GLuint sceneColorTexture = 0;
+static GLuint sceneNormalTexture = 0;
+static GLuint sceneDepthTexture = 0;
+static GLuint ssaoFBO = 0;
+static GLuint ssaoTexture = 0;
+// bloom only above a threshold
+static float bloomThreshold = 0.95f;
+static float bloomIntensity = 2.0f;
+// b key for bloom
+static bool useBloom = true;
+// o key for SSAO
+static bool useSSAO = true;
+
 // varied surface level outside of the road
 static const float FLAT_HALF_WIDTH = 7.0f;
 static const float HILL_BLEND = 5.0f;
@@ -133,6 +149,54 @@ static bool createShadowMap() {
  
 	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	return complete;
+}
+
+// New screen size texture for rendering
+static GLuint createScreenTexture(GLint internalFormat, GLenum format, GLenum type) {
+	GLuint texture;
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, screenWidth, screenHeight, 0, format, type, NULL);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	return texture;
+}
+
+// SSAO, record the depth and normal map for textures
+static bool createSceneFramebuffer() {
+	sceneColorTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
+	sceneNormalTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
+	sceneDepthTexture = createScreenTexture(GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_FLOAT);
+
+	glGenFramebuffers(1, &sceneFBO);
+	glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneColorTexture, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, sceneNormalTexture, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTexture, 0);
+	GLenum drawBuffers[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+	glDrawBuffers(2, drawBuffers);
+
+	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (!complete) std::cerr << "Scene framebuffer is incomplete." << std::endl;
+	return complete;
+}
+
+// SSAO, writes one occlusion value per pixel based on depth value of neighbouring pixels
+static bool createSSAOFramebuffer() {
+	ssaoTexture = createScreenTexture(GL_R8, GL_RED, GL_UNSIGNED_BYTE);
+
+	glGenFramebuffers(1, &ssaoFBO);
+	glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoTexture, 0);
+
+	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (!complete) std::cerr << "SSAO framebuffer is incomplete." << std::endl;
 	return complete;
 }
 
@@ -790,6 +854,10 @@ struct Model {
 	GLuint depthMVPID;
 	GLuint textureID;
 
+	// emission specifically for jellyfish bloom
+	glm::vec3 emission = glm::vec3(0.0f);
+	GLuint emissionID;
+	
 	tinygltf::Model model;
 
 	// Each VAO corresponds to each mesh primitive in the GLTF model
@@ -904,7 +972,8 @@ struct Model {
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		lightVPID = glGetUniformLocation(programID, "lightVP");
 		shadowMapID = glGetUniformLocation(programID, "shadowMap");
-
+		emissionID = glGetUniformLocation(programID, "emission");
+		
 		// Depth-only shaders used when rendering from the light
 		depthProgramID = LoadShadersFromFile("../final/shader/depth.vert", "../final/shader/depth.frag");
 		if (depthProgramID == 0) {
@@ -1098,6 +1167,7 @@ struct Model {
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
+		glUniform3fv(emissionID, 1, &emission[0]);
 
 		// Draw the GLTF model
 		glDisable(GL_CULL_FACE);
@@ -1784,6 +1854,169 @@ struct MantaRay {
 	}
 };
 
+// SSAO step 2, a quad covering the whole screen, for each
+// pixel it reads the depth and normal maps and estimates an occlusion value
+struct SSAOPass {
+	// two triangles covering the screen space
+	GLfloat vertex_buffer_data[12] = {
+		-1.0f, -1.0f,   
+		1.0f, -1.0f,   
+		1.0f,  1.0f,
+		
+		-1.0f, -1.0f,   
+		1.0f,  1.0f,  
+		-1.0f,  1.0f,
+	};
+
+	// OpenGL buffers
+	GLuint vertexArrayID;
+	GLuint vertexBufferID;
+
+	// Shader variable IDs
+	GLuint depthMapID;
+	GLuint normalMapID;
+	GLuint invVPID;
+	GLuint cameraPositionID;
+	GLuint texelSizeID;
+	GLuint focalLengthID;
+	GLuint programID;
+
+	void initialize() {
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_buffer_data), vertex_buffer_data, GL_STATIC_DRAW);
+
+		programID = LoadShadersFromFile("../final/shader/screen.vert", "../final/shader/ssao.frag");
+		if (programID == 0) {
+			std::cerr << "Failed to load SSAO shaders." << std::endl;
+		}
+		depthMapID = glGetUniformLocation(programID, "depthMap");
+		normalMapID = glGetUniformLocation(programID, "normalMap");
+		invVPID = glGetUniformLocation(programID, "invVP");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		texelSizeID = glGetUniformLocation(programID, "texelSize");
+		focalLengthID = glGetUniformLocation(programID, "focalLength");
+	}
+
+	void render(glm::mat4 vp, float focalLength) {
+		glUseProgram(programID);
+		glBindVertexArray(vertexArrayID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+
+		// rebuild pixels position from the depth
+		glm::mat4 invVP = glm::inverse(vp);
+		glUniformMatrix4fv(invVPID, 1, GL_FALSE, &invVP[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform2f(texelSizeID, 1.0f / screenWidth, 1.0f / screenHeight);
+		glUniform1f(focalLengthID, focalLength);
+
+		// depth map on 0, normal map on 1
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, sceneDepthTexture);
+		glUniform1i(depthMapID, 0);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, sceneNormalTexture);
+		glUniform1i(normalMapID, 1);
+
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+
+		glDisableVertexAttribArray(0);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteProgram(programID);
+	}
+};
+
+// Draw SSAO as postprocessing, with bloom and occlusion
+struct PostPass {
+	GLfloat vertex_buffer_data[12] = {
+		-1.0f, -1.0f,   
+		1.0f, -1.0f,   
+		1.0f,  1.0f,
+		
+		-1.0f, -1.0f,   
+		1.0f,  1.0f,  
+		-1.0f,  1.0f,
+	};
+
+	// OpenGL buffers
+	GLuint vertexArrayID;
+	GLuint vertexBufferID;
+
+	// Shader variable IDs
+	GLuint sceneTextureID;
+	GLuint ssaoTextureID;
+	GLuint texelSizeID;
+	GLuint thresholdID;
+	GLuint intensityID;
+	GLuint useSSAOID;
+	GLuint useBloomID;
+	GLuint programID;
+
+	void initialize() {
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_buffer_data), vertex_buffer_data, GL_STATIC_DRAW);
+
+		programID = LoadShadersFromFile("../final/shader/screen.vert", "../final/shader/post.frag");
+		if (programID == 0) {
+			std::cerr << "Failed to load post-processing shaders." << std::endl;
+		}
+		sceneTextureID = glGetUniformLocation(programID, "sceneTexture");
+		ssaoTextureID = glGetUniformLocation(programID, "ssaoTexture");
+		texelSizeID = glGetUniformLocation(programID, "texelSize");
+		thresholdID = glGetUniformLocation(programID, "threshold");
+		intensityID = glGetUniformLocation(programID, "intensity");
+		useSSAOID = glGetUniformLocation(programID, "useSSAO");
+		useBloomID = glGetUniformLocation(programID, "useBloom");
+	}
+
+	void render() {
+		glUseProgram(programID);
+		glBindVertexArray(vertexArrayID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glUniform2f(texelSizeID, 1.0f / screenWidth, 1.0f / screenHeight);
+		glUniform1f(thresholdID, bloomThreshold);
+		glUniform1f(intensityID, bloomIntensity);
+		glUniform1i(useSSAOID, useSSAO ? 1 : 0);
+		glUniform1i(useBloomID, useBloom ? 1 : 0);
+
+		// scene colour on 0, occlusion on 1
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, sceneColorTexture);
+		glUniform1i(sceneTextureID, 0);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, ssaoTexture);
+		glUniform1i(ssaoTextureID, 1);
+
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+
+		glDisableVertexAttribArray(0);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteProgram(programID);
+	}
+};
+
 int main(void)
 {
 	// Initialise GLFW
@@ -1827,6 +2060,15 @@ int main(void)
 	glEnable(GL_CULL_FACE);
 	
 	createShadowMap();
+	
+	// camera view and SSAO result
+	glfwGetFramebufferSize(window, &screenWidth, &screenHeight);
+	createSceneFramebuffer();
+	createSSAOFramebuffer();
+	SSAOPass ssaoPass;
+	ssaoPass.initialize();
+	PostPass postPass;
+	postPass.initialize();
 
 	// create the scene with repeating tiles
 	SeabedTile tile;
@@ -1849,6 +2091,9 @@ int main(void)
 	jellyfish.initialize("../final/assets/props/jellyfish/jellyfish.gltf", "jellyfish", KIT_SCALE);
 	bubbles.initialize("../final/assets/props/bubbles/bubbles.gltf", "bubbles", KIT_SCALE);
 	
+	// jellyfish glow, which is affected by bloom
+	jellyfish.emission = glm::vec3(0.6f, 0.4f, 0.7f);
+	
 	BusStop busStop;
 	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
 	
@@ -1867,7 +2112,8 @@ int main(void)
 	projectionMatrix = glm::perspective(glm::radians(FoV), (float)windowWidth / windowHeight, zNear, zFar);
 
 	std::cout << "Manta: Up/Down swim forwards/backwards, Left/Right turn, W/S rise/sink\n"
-			  << "C: free camera on/off (arrow keys then move the camera), R: reset, Esc: quit" << std::endl;
+			  << "C: free camera on/off (arrow keys then move the camera), R: reset, Esc: quit\n" 
+	          << "B: bloom on/off, O: SSAO on/off" << std::endl;
 
 	// Time and frame rate tracking (lab 4)
 	static double lastTime = glfwGetTime();
@@ -2035,12 +2281,26 @@ int main(void)
 		glEnable(GL_CULL_FACE);
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-		// Second pass, from the camera
+		// Second pass, from the camera into scene textures
+		// and not the screen
+		glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
+		glViewport(0, 0, screenWidth, screenHeight);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		drawScene(false);
+		
+		// Third pass, SSAO step 2 occlusion for every pixel, from the depth and normal maps
+		glDisable(GL_DEPTH_TEST);
+		glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+		float focalLength = projectionMatrix[1][1] * screenHeight * 0.5f;
+		ssaoPass.render(vp, focalLength);
+
+		// Fourth pass, to the screen with SSAO step 3, occlusion and bloom
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
 		glViewport(0, 0, fbWidth, fbHeight);
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-		drawScene(false);
+		postPass.render();
+		glEnable(GL_DEPTH_TEST);
 		
 		// FPS tracking
 		frames++;
@@ -2080,6 +2340,14 @@ int main(void)
 	manta.cleanup();
 	glDeleteFramebuffers(1, &shadowFBO);
 	glDeleteTextures(1, &shadowTexture);
+	ssaoPass.cleanup();
+	postPass.cleanup();
+	glDeleteFramebuffers(1, &sceneFBO);
+	glDeleteFramebuffers(1, &ssaoFBO);
+	glDeleteTextures(1, &ssaoTexture);
+	glDeleteTextures(1, &sceneColorTexture);
+	glDeleteTextures(1, &sceneDepthTexture);
+	glDeleteTextures(1, &sceneNormalTexture);
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
@@ -2111,6 +2379,18 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	}
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
+	
+	// switch the effects off and on, to compare
+	if (key == GLFW_KEY_B && action == GLFW_PRESS)
+	{
+		useBloom = !useBloom;
+		std::cout << "bloom " << (useBloom ? "on" : "off") << std::endl;
+	}
+	if (key == GLFW_KEY_O && action == GLFW_PRESS)
+	{
+		useSSAO = !useSSAO;
+		std::cout << "SSAO " << (useSSAO ? "on" : "off") << std::endl;
+	}
 
 	// arrow keys move the camera only in free-camera mode
 	if (!freeCamera) return;

@@ -9,7 +9,12 @@ uniform sampler2D textureSampler;
 uniform vec3 cameraPosition;
 uniform vec3 waterColor;
 
-out vec3 finalColor;
+// output colour and the normal for SSAO
+layout(location = 0) out vec3 finalColor;
+layout(location = 1) out vec3 normalOutput;
+
+// Glow added to the lighting for jellyfish bloom
+uniform vec3 emission;
 
 uniform vec3 lightDirection;
 uniform vec3 lightIntensity;
@@ -64,9 +69,10 @@ void main()
 	vec3 radiance = direct + ambient;
 
 	// Tone mapping and gamma correction
-	vec3 surfaceColor = gammaCorrect(toneMap(radiance));
+	vec3 surfaceColor = gammaCorrect(toneMap(radiance)) + emission;
 
 	// Fog to hide the edge of the tile grid
 	float fog = exp(-pow(length(worldPosition - cameraPosition) / 25.0, 2.0));
 	finalColor = mix(waterColor, surfaceColor, fog);
+	normalOutput = normal;
 }

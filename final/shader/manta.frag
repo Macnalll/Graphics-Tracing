@@ -10,7 +10,8 @@ uniform vec3 baseColor;
 uniform vec3 cameraPosition;
 uniform vec3 waterColor;
 
-out vec3 finalColor;
+layout(location = 0) out vec3 finalColor;
+layout(location = 1) out vec3 normalOutput;
 
 uniform vec3 lightDirection;
 uniform vec3 lightIntensity;
