@@ -4,6 +4,7 @@
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 vertexColor;
 layout(location = 2) in vec2 vertexUV;
+layout(location = 3) in vec3 vertexNormal;
 
 // Output data, to be interpolated for each fragment
 out vec3 color;
@@ -29,7 +30,7 @@ float seabedHeight(vec2 p) {
 
 void main() {
 	vec3 position = vertexPosition;
-	vec3 normal = vec3(0.0, 1.0, 0.0);
+	vec3 normal = normalize(mat3(M) * vertexNormal);
 
 	if (useHeight == 1) {
 		// height depends on world space position

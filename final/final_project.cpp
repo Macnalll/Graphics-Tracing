@@ -53,6 +53,19 @@ static const int TILE_RADIUS = 3;
 static const float ROAD_HALF_WIDTH = 3.2f;
 static const glm::vec3 waterColor(0.12f, 0.36f, 0.45f);
 
+// light mapping, coming from a direction (the sun) rather than a single point
+static glm::vec3 lightDirection = glm::normalize(glm::vec3(-0.35f, -1.0f, -0.25f));
+static glm::vec3 lightIntensity(7.0f, 7.0f, 7.0f);
+static glm::vec3 lightUp(0.0f, 0.0f, 1.0f);
+static const int shadowMapWidth = 2048;
+static const int shadowMapHeight = 2048;
+static const float shadowHalfSize = 35.0f;
+static const float shadowDepthRange = 60.0f;
+
+// shadow mapping
+static GLuint shadowFBO = 0;
+static GLuint shadowTexture = 0;
+
 // varied surface level outside of the road
 static const float FLAT_HALF_WIDTH = 7.0f;
 static const float HILL_BLEND = 5.0f;
@@ -96,6 +109,33 @@ static GLuint LoadTexture(const char *texture_file_path) {
 	return texture;
 }
 
+static bool createShadowMap() {
+	glGenTextures(1, &shadowTexture);
+	glBindTexture(GL_TEXTURE_2D, shadowTexture);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadowMapWidth, shadowMapHeight,
+				 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+	
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+	
+	GLfloat border[] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+	glBindTexture(GL_TEXTURE_2D, 0);
+ 
+	// Frame buffer object with the depth bugger
+	glGenFramebuffers(1, &shadowFBO);
+	glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowTexture, 0);
+	glDrawBuffer(GL_NONE);
+	glReadBuffer(GL_NONE);
+ 
+	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	return complete;
+}
+
 // Ground tile
 struct SeabedTile {
 	glm::vec3 position;
@@ -127,6 +167,16 @@ struct SeabedTile {
 	GLuint useHeightID;
 	GLuint programID;
 
+	// Light & shadow map
+	GLuint lightDirectionID;
+	GLuint lightIntensityID;
+	GLuint lightVPID;
+	GLuint shadowMapID;
+	GLuint depthProgramID;
+	GLuint depthMVPID;
+	GLuint depthModelMatrixID;
+	GLuint depthUseHeightID;
+	
 	void initialize(glm::vec3 position, glm::vec3 scale) {
 		this->position = position;
 		this->scale = scale;
@@ -166,7 +216,7 @@ struct SeabedTile {
 		
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLfloat), index_buffer_data.data(), GL_STATIC_DRAW);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLuint), index_buffer_data.data(), GL_STATIC_DRAW);
 		
 		programID = LoadShadersFromFile("../final/shader/tile.vert", "../final/shader/tile.frag");
 		if (programID == 0) {
@@ -180,10 +230,49 @@ struct SeabedTile {
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 		useHeightID = glGetUniformLocation(programID, "useHeight");
 
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		lightVPID = glGetUniformLocation(programID, "lightVP");
+		shadowMapID = glGetUniformLocation(programID, "shadowMap");
+
+		// depth shaders
+		depthProgramID = LoadShadersFromFile("../final/shader/depth.vert", "../final/shader/depth.frag");
+		if (depthProgramID == 0) {
+			std::cerr << "Failed to load depth shaders." << std::endl;
+		}
+		depthMVPID = glGetUniformLocation(depthProgramID, "lightMVP");
+		depthModelMatrixID = glGetUniformLocation(depthProgramID, "M");
+		depthUseHeightID = glGetUniformLocation(depthProgramID, "useHeight");
+		
 		textureID = LoadTexture("../final/assets/sand.jpg");
 	}
 
-	void render(glm::mat4 cameraMatrix) {
+	// draw the tile from the light direction
+	void renderDepth(glm::mat4 lightVP) {
+		glUseProgram(depthProgramID);
+		glBindVertexArray(vertexArrayID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+
+		glm::mat4 modelMatrix = glm::mat4(1.0f);
+		modelMatrix = glm::translate(modelMatrix, position);
+		modelMatrix = glm::scale(modelMatrix, scale);
+
+		glm::mat4 lightMVP = lightVP * modelMatrix;
+		glUniformMatrix4fv(depthMVPID, 1, GL_FALSE, &lightMVP[0][0]);
+		glUniformMatrix4fv(depthModelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniform1i(depthUseHeightID, 1);
+
+		glDrawElements(GL_TRIANGLES, (GLsizei)index_buffer_data.size(), GL_UNSIGNED_INT, (void *)0);
+
+		glDisableVertexAttribArray(0);
+	}
+	
+	void render(glm::mat4 cameraMatrix, glm::mat4 lightVP, GLuint shadowTex) {
 		glUseProgram(programID);
 		glBindVertexArray(vertexArrayID);
 
@@ -199,6 +288,9 @@ struct SeabedTile {
 		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
 		glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
+		// normal for flat tile, replaced in tile.vert
+		glVertexAttrib3f(3, 0, 1, 0);
+		
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
 		// Model transform
@@ -215,6 +307,14 @@ struct SeabedTile {
 		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
 		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
+		// Set light data
+		glUniform3fv(lightDirectionID, 1, &lightDirection[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniformMatrix4fv(lightVPID, 1, GL_FALSE, &lightVP[0][0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, shadowTex);
+		glUniform1i(shadowMapID, 1);
+		
 		// Set textureSampler to use texture unit 0
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
@@ -236,6 +336,7 @@ struct SeabedTile {
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
+		glDeleteProgram(depthProgramID);
 	}
 };
 
@@ -286,6 +387,12 @@ struct Road {
 	GLuint textureSamplerID;
 	GLuint programID;
 
+	// Light & shadow map
+	GLuint lightDirectionID;
+	GLuint lightIntensityID;
+	GLuint lightVPID;
+	GLuint shadowMapID;
+	
 	void initialize(glm::vec3 position, glm::vec3 scale) {
 		this->position = position;
 		this->scale = scale;
@@ -326,10 +433,16 @@ struct Road {
 		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		lightVPID = glGetUniformLocation(programID, "lightVP");
+		shadowMapID = glGetUniformLocation(programID, "shadowMap");
+		
 		textureID = LoadTexture("../final/assets/road.jpg");
 	}
 
-	void render(glm::mat4 cameraMatrix) {
+	// no depth render needed as the road is flat on the seabed
+	void render(glm::mat4 cameraMatrix, glm::mat4 lightVP, GLuint shadowTex) {
 		glUseProgram(programID);
 		glBindVertexArray(vertexArrayID);
 
@@ -345,6 +458,8 @@ struct Road {
 		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
 		glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
+		glVertexAttrib3f(3, 0.0f, 1.0f, 0.0f);
+		
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
 		glm::mat4 modelMatrix = glm::mat4(1.0f);
@@ -358,6 +473,13 @@ struct Road {
 		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
 		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
+		glUniform3fv(lightDirectionID, 1, &lightDirection[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniformMatrix4fv(lightVPID, 1, GL_FALSE, &lightVP[0][0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, shadowTex);
+		glUniform1i(shadowMapID, 1);
+		
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
@@ -387,6 +509,7 @@ struct BusStop {
 	std::vector<GLfloat> vertex_buffer_data;
 	std::vector<GLfloat> color_buffer_data;
 	std::vector<GLfloat> uv_buffer_data;
+	std::vector<GLfloat> normal_buffer_data;
 	std::vector<GLuint> index_buffer_data;
 
 	// OpenGL buffers
@@ -394,6 +517,7 @@ struct BusStop {
 	GLuint vertexBufferID;
 	GLuint colorBufferID;
 	GLuint uvBufferID;
+	GLuint normalBufferID;
 	GLuint indexBufferID;
 	GLuint textureID;
 
@@ -404,6 +528,15 @@ struct BusStop {
 	GLuint waterColorID;
 	GLuint textureSamplerID;
 	GLuint programID;
+	
+	// Light & shadow map
+	GLuint lightDirectionID;
+	GLuint lightIntensityID;
+	GLuint lightVPID;
+	GLuint shadowMapID;
+	
+	GLuint depthProgramID;
+	GLuint depthMVPID;
 
 	// Adds one triangle, ordered anticlockwise when seen from the outward side
 	void addTriangle(glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 outward, glm::vec3 color) {
@@ -411,10 +544,12 @@ struct BusStop {
 
 		GLuint first = (GLuint)(vertex_buffer_data.size() / 3);
 		glm::vec3 corners[3] = { a, b, c };
+		glm::vec3 normal = glm::normalize(outward);
 		for (int i = 0; i < 3; ++i) {
 			vertex_buffer_data.insert(vertex_buffer_data.end(), { corners[i].x, corners[i].y, corners[i].z });
 			color_buffer_data.insert(color_buffer_data.end(), { color.r, color.g, color.b });
 			uv_buffer_data.insert(uv_buffer_data.end(), { 0.0f, 0.0f });
+			normal_buffer_data.insert(normal_buffer_data.end(), { normal.x, normal.y, normal.z });
 			index_buffer_data.push_back(first + i);
 		}
 	}
@@ -493,6 +628,10 @@ struct BusStop {
 		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
 		glBufferData(GL_ARRAY_BUFFER, uv_buffer_data.size() * sizeof(GLfloat), uv_buffer_data.data(), GL_STATIC_DRAW);
 
+		glGenBuffers(1, &normalBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, normalBufferID);
+		glBufferData(GL_ARRAY_BUFFER, normal_buffer_data.size() * sizeof(GLfloat), normal_buffer_data.data(), GL_STATIC_DRAW);
+		
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLuint), index_buffer_data.data(), GL_STATIC_DRAW);
@@ -508,6 +647,18 @@ struct BusStop {
 		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 		
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		lightVPID = glGetUniformLocation(programID, "lightVP");
+		shadowMapID = glGetUniformLocation(programID, "shadowMap");
+
+		// depth shaders
+		depthProgramID = LoadShadersFromFile("../final/shader/depth.vert", "../final/shader/depth.frag");
+		if (depthProgramID == 0) {
+			std::cerr << "Failed to load depth shaders." << std::endl;
+		}
+		depthMVPID = glGetUniformLocation(depthProgramID, "lightMVP");
+		
 		GLubyte whitePixel[4] = { 255, 255, 255, 255 };
 		glGenTextures(1, &textureID);
 		glBindTexture(GL_TEXTURE_2D, textureID);
@@ -515,8 +666,31 @@ struct BusStop {
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	}
+	
+	// draw the bus stop from the light direction
+	void renderDepth(glm::mat4 lightVP) {
+		glUseProgram(depthProgramID);
+		glBindVertexArray(vertexArrayID);
 
-	void render(glm::mat4 cameraMatrix) {
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+
+		glm::mat4 modelMatrix = glm::mat4(1.0f);
+		modelMatrix = glm::translate(modelMatrix, position);
+		modelMatrix = glm::rotate(modelMatrix, rotationY, glm::vec3(0.0f, 1.0f, 0.0f));
+
+		glm::mat4 lightMVP = lightVP * modelMatrix;
+		glUniformMatrix4fv(depthMVPID, 1, GL_FALSE, &lightMVP[0][0]);
+
+		glDrawElements(GL_TRIANGLES, (GLsizei)index_buffer_data.size(), GL_UNSIGNED_INT, (void *)0);
+
+		glDisableVertexAttribArray(0);
+	}
+
+	void render(glm::mat4 cameraMatrix, glm::mat4 lightVP, GLuint shadowTex) {
 		glUseProgram(programID);
 		glBindVertexArray(vertexArrayID);
 
@@ -532,6 +706,10 @@ struct BusStop {
 		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
 		glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
+		glEnableVertexAttribArray(3);
+		glBindBuffer(GL_ARRAY_BUFFER, normalBufferID);
+		glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 0, 0);
+		
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
 		glm::mat4 modelMatrix = glm::mat4(1.0f);
@@ -545,6 +723,14 @@ struct BusStop {
 		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
 		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
+		// shadow map
+		glUniform3fv(lightDirectionID, 1, &lightDirection[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniformMatrix4fv(lightVPID, 1, GL_FALSE, &lightVP[0][0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, shadowTex);
+		glUniform1i(shadowMapID, 1);
+		
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
@@ -560,14 +746,14 @@ struct BusStop {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &colorBufferID);
 		glDeleteBuffers(1, &uvBufferID);
+		glDeleteBuffers(1, &normalBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
+		glDeleteProgram(depthProgramID);
 	}
 };
-
-
 
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
 
@@ -594,6 +780,14 @@ struct Model {
 	GLuint waterColorID;
 	GLuint textureSamplerID;
 	GLuint programID;
+	
+	GLuint lightDirectionID;
+	GLuint lightIntensityID;
+	GLuint lightVPID;
+	GLuint shadowMapID;
+
+	GLuint depthProgramID;
+	GLuint depthMVPID;
 	GLuint textureID;
 
 	tinygltf::Model model;
@@ -705,6 +899,18 @@ struct Model {
 		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
 		waterColorID = glGetUniformLocation(programID, "waterColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		lightVPID = glGetUniformLocation(programID, "lightVP");
+		shadowMapID = glGetUniformLocation(programID, "shadowMap");
+
+		// Depth-only shaders used when rendering from the light
+		depthProgramID = LoadShadersFromFile("../final/shader/depth.vert", "../final/shader/depth.frag");
+		if (depthProgramID == 0) {
+			std::cerr << "Failed to load depth shaders." << std::endl;
+		}
+		depthMVPID = glGetUniformLocation(depthProgramID, "lightMVP");
 
 		// use a fully white texture to maintain the original colour
 		GLubyte whitePixel[4] = { 255, 255, 255, 255 };
@@ -860,7 +1066,17 @@ struct Model {
 		drawModelNodes(primitiveObjects, model, model.nodes[objectNode]);
 	}
 
-	void render(glm::mat4 cameraMatrix) {
+	// draw models from light direction
+	void renderDepth(glm::mat4 lightVP) {
+		glUseProgram(depthProgramID);
+
+		glm::mat4 lightMVP = lightVP * modelMatrix * baseMatrix;
+		glUniformMatrix4fv(depthMVPID, 1, GL_FALSE, &lightMVP[0][0]);
+
+		drawModel(primitiveObjects, model);
+	}
+	
+	void render(glm::mat4 cameraMatrix, glm::mat4 lightVP, GLuint shadowTex) {
 		glUseProgram(programID);
 
 		// Location, then specific object's size
@@ -871,6 +1087,14 @@ struct Model {
 		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
 		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
+		// shadow map
+		glUniform3fv(lightDirectionID, 1, &lightDirection[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniformMatrix4fv(lightVPID, 1, GL_FALSE, &lightVP[0][0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, shadowTex);
+		glUniform1i(shadowMapID, 1);
+		
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
@@ -897,20 +1121,24 @@ struct Model {
 		}
 		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
+		glDeleteProgram(depthProgramID);
 	}
 };
 
 // Draw models
-static void placeModel(Model &m, glm::mat4 vp, float x, float y, float z, float yaw, float scale) {
+static void placeModel(Model &m, glm::mat4 vp, glm::mat4 lightVP, bool depthPass, 
+	float x, float y, float z, float yaw, float scale) {
 	m.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(x, y, z))
 	              * glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f))
 	              * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
-	m.render(vp);
+	if (depthPass) m.renderDepth(lightVP);
+	else m.render(vp, lightVP, shadowTexture);
 }
 
 // Place model on seabed
-static void placeOnSeabed(Model &m, glm::mat4 vp, float x, float z, float yaw, float scale, float sink) {
-	placeModel(m, vp, x, seabedHeight(x, z) - sink * m.size * scale, z, yaw, scale);
+static void placeOnSeabed(Model &m, glm::mat4 vp, glm::mat4 lightVP, bool depthPass,
+	float x, float z, float yaw, float scale, float sink) {
+	placeModel(m, vp, lightVP, depthPass, x, seabedHeight(x, z) - sink * m.size * scale, z, yaw, scale);
 }
 
 // Manta ray - skinned and animated GLTF model that hovers above the sea floor
@@ -931,6 +1159,18 @@ struct MantaRay {
 	GLuint cameraPositionID;
 	GLuint waterColorID;
 
+	// Light & shadow map
+	GLuint lightDirectionID;
+	GLuint lightIntensityID;
+	GLuint lightVPID;
+	GLuint shadowMapID;
+	
+	GLuint depthProgramID;
+	GLuint depthMVPID;
+	GLuint depthJointMatricesID;
+	// skip drawing depth shaders in drawMesh, as they have no colour
+	bool drawingDepth = false;
+	
 	tinygltf::Model model;
 
 	// Each VAO corresponds to each mesh primitive in the GLTF model
@@ -1298,6 +1538,19 @@ struct MantaRay {
 		baseColorID = glGetUniformLocation(programID, "baseColor");
 		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
 		waterColorID = glGetUniformLocation(programID, "waterColor");
+		
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		lightVPID = glGetUniformLocation(programID, "lightVP");
+		shadowMapID = glGetUniformLocation(programID, "shadowMap");
+
+		// depth shaders
+		depthProgramID = LoadShadersFromFile("../final/shader/mantaDepth.vert", "../final/shader/depth.frag");
+		if (depthProgramID == 0) {
+			std::cerr << "Failed to load depth shaders." << std::endl;
+		}
+		depthMVPID = glGetUniformLocation(depthProgramID, "lightMVP");
+		depthJointMatricesID = glGetUniformLocation(depthProgramID, "jointMatrices");
 	}
 
 	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects,
@@ -1421,7 +1674,7 @@ struct MantaRay {
 				const std::vector<double> &f = model.materials[primitive.material].pbrMetallicRoughness.baseColorFactor;
 				baseColor = glm::pow(glm::vec3((float)f[0], (float)f[1], (float)f[2]), glm::vec3(1.0f / 2.2f));
 			}
-			glUniform3fv(baseColorID, 1, &baseColor[0]);
+			if (!drawingDepth) glUniform3fv(baseColorID, 1, &baseColor[0]);
 
 			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbos.at(indexAccessor.bufferView));
 
@@ -1452,17 +1705,41 @@ struct MantaRay {
 			drawModelNodes(primitiveObjects, model, model.nodes[scene.nodes[i]]);
 		}
 	}
-
-	void render(glm::mat4 cameraMatrix, float time) {
-		glUseProgram(programID);
-		
-		// manta movements
+	
+	// save manta movements for render and depth render
+	glm::mat4 getModelMatrix(float time) {
 		glm::vec3 hover = position + glm::vec3(0.0f, 0.15f * std::sin(time * 1.2f), 0.0f);
 		glm::mat4 modelMatrix = glm::mat4(1.0f);
 		modelMatrix = glm::translate(modelMatrix, hover);
 		modelMatrix = glm::rotate(modelMatrix, rotationY + 0.08f * std::sin(time * 0.5f), glm::vec3(0.0f, 1.0f, 0.0f));
 		modelMatrix = glm::rotate(modelMatrix, bank, glm::vec3(0.0f, 0.0f, 1.0f));
 		modelMatrix = glm::scale(modelMatrix, glm::vec3(scale));
+		return modelMatrix;
+	}
+	
+	// draw manta from light direction
+	void renderDepth(glm::mat4 lightVP, float time) {
+		glUseProgram(depthProgramID);
+
+		glm::mat4 lightMVP = lightVP * getModelMatrix(time);
+		glUniformMatrix4fv(depthMVPID, 1, GL_FALSE, &lightMVP[0][0]);
+
+		if (!skinObjects.empty()) {
+			const std::vector<glm::mat4> &jointMatrices = skinObjects[0].jointMatrices;
+			glUniformMatrix4fv(depthJointMatricesID, (GLsizei)jointMatrices.size(), GL_FALSE,
+				glm::value_ptr(jointMatrices[0]));
+		}
+
+		drawingDepth = true;
+		drawModel(primitiveObjects, model);
+		drawingDepth = false;
+	}
+
+	void render(glm::mat4 cameraMatrix, glm::mat4 lightVP, GLuint shadowTex, float time) {
+		glUseProgram(programID);
+		
+		// manta movements
+		glm::mat4 modelMatrix = getModelMatrix(time);
 
 		// Set camera
 		glm::mat4 mvp = cameraMatrix * modelMatrix;
@@ -1480,6 +1757,14 @@ struct MantaRay {
 		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
 		glUniform3fv(waterColorID, 1, &waterColor[0]);
 
+		// shadow map
+		glUniform3fv(lightDirectionID, 1, &lightDirection[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniformMatrix4fv(lightVPID, 1, GL_FALSE, &lightVP[0][0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, shadowTex);
+		glUniform1i(shadowMapID, 1);
+		
 		// Draw the GLTF model
 		glDisable(GL_CULL_FACE);
 		drawModel(primitiveObjects, model);
@@ -1495,6 +1780,7 @@ struct MantaRay {
 			for (const auto &vbo : primitiveObjects[0].vbos) glDeleteBuffers(1, &vbo.second);
 		}
 		glDeleteProgram(programID);
+		glDeleteProgram(depthProgramID);
 	}
 };
 
@@ -1539,6 +1825,8 @@ int main(void)
 
 	glEnable(GL_DEPTH_TEST);
 	glEnable(GL_CULL_FACE);
+	
+	createShadowMap();
 
 	// create the scene with repeating tiles
 	SeabedTile tile;
@@ -1592,8 +1880,6 @@ int main(void)
 		float deltaTime = float(currentTime - lastTime);
 		lastTime = currentTime;
 
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
 		if (resetRequested) {
 			resetRequested = false;
 			manta.position = mantaStart;
@@ -1634,84 +1920,128 @@ int main(void)
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 		
+		mantaAnimationTime += deltaTime * (1.0f + 1.5f * std::fabs(mantaSpeed) / mantaMaxSpeed);
+		manta.update(mantaAnimationTime);
+		
+		// light view and projection, unlike lab 3 it is a direction light instead of a 
+		// point. Covers 70 by 70 m area around manta position
+		// center snapped to a whole texel for better light rendering
+		glm::vec3 viewForward = lookat - eye_center;
+		viewForward.y = 0.0f;
+		if (glm::length(viewForward) > 1e-4f) viewForward = glm::normalize(viewForward);
+		glm::vec3 shadowCentre = eye_center + viewForward * 15.0f;
+		glm::mat4 lightView = glm::lookAt(glm::vec3(0.0f), lightDirection, lightUp);
+		glm::vec3 centre = glm::vec3(lightView * glm::vec4(shadowCentre, 1.0f));
+		float texel = 2.0f * shadowHalfSize / shadowMapWidth;
+		centre.x = std::floor(centre.x / texel) * texel;
+		centre.y = std::floor(centre.y / texel) * texel;
+		glm::mat4 lightProjection = glm::ortho(centre.x - shadowHalfSize, centre.x + shadowHalfSize,
+		centre.y - shadowHalfSize, centre.y + shadowHalfSize,
+		-centre.z - shadowDepthRange, -centre.z + shadowDepthRange);
+		glm::mat4 lightVP = lightProjection * lightView;
+		
 		// infinite scene code, moves the tiles so there are always tiles surrounding the camera
 		int centreX = (int)std::floor(eye_center.x / TILE_SIZE + 0.5f);
 		int centreZ = (int)std::floor(eye_center.z / TILE_SIZE + 0.5f);
-		for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
-			for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
-				tile.position = glm::vec3(i * TILE_SIZE, 0.0f, j * TILE_SIZE);
-				tile.render(vp);
-			}
-			// The road runs along x through z = 0, one piece per tile column
-			road.position = glm::vec3(i * TILE_SIZE, 0.01f, 0.0f);
-			road.render(vp);
-		}
 		
-		// place objects on each tile, repeating objects through a has so the tiles stay
-		// the same on the infinite scale
-		for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
-			for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
-				int k = 0;
-				auto R = [&]() { return hash01(i, j, k++); };
-				auto randomX = [&]() { return (i + R() - 0.5f) * TILE_SIZE; };
-				auto randomZ = [&]() { return (j + R() - 0.5f) * TILE_SIZE; };
-				// keep road empty
-				const float clear = FLAT_HALF_WIDTH + 2.0f;
+		// light space projection for objects and shadows
+		auto drawScene = [&](bool depthPass)
+		{
+			for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
+				for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
+					tile.position = glm::vec3(i * TILE_SIZE, 0.0f, j * TILE_SIZE);
+					if (depthPass) tile.renderDepth(lightVP);
+					else tile.render(vp, lightVP, shadowTexture);
+				}
+				// The road runs along x through z = 0, one piece per tile column
+				road.position = glm::vec3(i * TILE_SIZE, 0.01f, 0.0f);
+				if (!depthPass) road.render(vp, lightVP, shadowTexture);
+			}
+		
+			// place objects on each tile, repeating objects through a has so the tiles stay
+			// the same on the infinite scale
+			for (int i = centreX - TILE_RADIUS; i <= centreX + TILE_RADIUS; ++i) {
+				for (int j = centreZ - TILE_RADIUS; j <= centreZ + TILE_RADIUS; ++j) {
+					int k = 0;
+					auto R = [&]() { return hash01(i, j, k++); };
+					auto randomX = [&]() { return (i + R() - 0.5f) * TILE_SIZE; };
+					auto randomZ = [&]() { return (j + R() - 0.5f) * TILE_SIZE; };
+					// keep road empty
+					const float clear = FLAT_HALF_WIDTH + 2.0f;
 				
-				// randomly place number of objects with random position, upright rotation and scale
-				// on each etile
-				auto scatter = [&](Model &m, int count, float minScale, float maxScale, float sink, float extraClear) {
-					for (int n = 0; n < count; ++n) {
+					// randomly place number of objects with random position, upright rotation and scale
+					// on each etile
+					auto scatter = [&](Model &m, int count, float minScale, float maxScale, float sink, float extraClear) {
+						for (int n = 0; n < count; ++n) {
+							float x = randomX(), z = randomZ(), yaw = R() * 6.2832f;
+							float scale = minScale + (maxScale - minScale) * R();
+							if (std::fabs(z) > clear + extraClear) placeOnSeabed(m, vp, lightVP, depthPass, x, z, yaw, scale, sink);
+						}
+					};
+					scatter(rockBig,     (int)(R() * 2.0f), 0.8f, 1.3f, 0.10f, 1.0f);
+					scatter(rockSmall,   (int)(R() * 4.0f), 0.7f, 1.5f, 0.10f, 0.0f);
+					// sink the seaweed, bush and branch into the ground
+					scatter(seaweedTall, 2 + (int)(R() * 5.0f), 0.5f, 1.8f, 0.09f, 0.0f);
+					scatter(seaweedBush, 1 + (int)(R() * 4.0f), 0.5f, 1.6f, 0.13f, 0.0f);
+					scatter(coralBranch, 1 + (int)(R() * 4.0f), 0.5f, 1.8f, 0.14f, 0.0f);
+					scatter(coralTube,   (int)(R() * 3.0f), 0.8f, 1.4f, 0.02f, 0.0f);
+					scatter(seaArch,     R() < 0.10f ? 1 : 0, 0.9f, 1.2f, 0.05f, 3.0f);
+					scatter(chest,       R() < 0.12f ? 1 : 0, 1.0f, 1.0f, 0.05f, 0.0f);
+					scatter(crab,        R() < 0.20f ? 1 : 0, 0.9f, 1.1f, 0.00f, 0.0f);
+
+					// bubble streams, moving up from the ground
+					int streams = (int)(R() * 3.0f);
+					for (int n = 0; n < streams; ++n) {
+						float x = randomX(), z = randomZ(), phase = R(), scale = 1.0f + 0.5f * R();
+						if (std::fabs(z) <= clear) continue;
+						const float riseSpeed = 0.8f, riseHeight = 6.0f;
+						float columnHeight = bubbles.size * scale;
+						float cycle = (riseHeight + columnHeight) / riseSpeed;
+						for (int copy = 0; copy < 2; ++copy) {
+							float t = std::fmod((float)currentTime / cycle + phase + 0.5f * copy, 1.0f);
+							float rise = t * (riseHeight + columnHeight) - columnHeight;
+							float fade = 1.0f - glm::smoothstep(0.8f, 1.0f, t);
+							float sway = 0.15f * std::sin((float)currentTime * 1.5f + 6.2832f * phase + copy);
+							if (fade > 0.01f)
+								placeModel(bubbles, vp, lightVP, depthPass, x + sway, 
+									seabedHeight(x, z) + rise, z, 6.2832f * phase, scale * fade);
+						}
+					}
+
+					// floating jellyfish
+					if (R() < 0.40f) {
 						float x = randomX(), z = randomZ(), yaw = R() * 6.2832f;
-						float scale = minScale + (maxScale - minScale) * R();
-						if (std::fabs(z) > clear + extraClear) placeOnSeabed(m, vp, x, z, yaw, scale, sink);
+						float height = 2.0f + 3.0f * R(), phase = R() * 6.2832f;
+						float y = seabedHeight(x, z) + height + 0.4f * std::sin((float)currentTime * 0.8f + phase);
+						if (std::fabs(z) > clear) placeModel(jellyfish, vp, lightVP, depthPass, 
+							x, y, z, yaw + 0.2f * (float)currentTime, 1.0f);
 					}
-				};
-				scatter(rockBig,     (int)(R() * 2.0f), 0.8f, 1.3f, 0.10f, 1.0f);
-				scatter(rockSmall,   (int)(R() * 4.0f), 0.7f, 1.5f, 0.10f, 0.0f);
-				// sink the seaweed, bush and branch into the ground
-				scatter(seaweedTall, 2 + (int)(R() * 5.0f), 0.5f, 1.8f, 0.09f, 0.0f);
-				scatter(seaweedBush, 1 + (int)(R() * 4.0f), 0.5f, 1.6f, 0.13f, 0.0f);
-				scatter(coralBranch, 1 + (int)(R() * 4.0f), 0.5f, 1.8f, 0.14f, 0.0f);
-				scatter(coralTube,   (int)(R() * 3.0f), 0.8f, 1.4f, 0.02f, 0.0f);
-				scatter(seaArch,     R() < 0.10f ? 1 : 0, 0.9f, 1.2f, 0.05f, 3.0f);
-				scatter(chest,       R() < 0.12f ? 1 : 0, 1.0f, 1.0f, 0.05f, 0.0f);
-				scatter(crab,        R() < 0.20f ? 1 : 0, 0.9f, 1.1f, 0.00f, 0.0f);
-
-				// bubble streams, moving up from the ground
-				int streams = (int)(R() * 3.0f);
-				for (int n = 0; n < streams; ++n) {
-					float x = randomX(), z = randomZ(), phase = R(), scale = 1.0f + 0.5f * R();
-					if (std::fabs(z) <= clear) continue;
-					const float riseSpeed = 0.8f, riseHeight = 6.0f;
-					float columnHeight = bubbles.size * scale;
-					float cycle = (riseHeight + columnHeight) / riseSpeed;
-					for (int copy = 0; copy < 2; ++copy) {
-						float t = std::fmod((float)currentTime / cycle + phase + 0.5f * copy, 1.0f);
-						float rise = t * (riseHeight + columnHeight) - columnHeight;
-						float fade = 1.0f - glm::smoothstep(0.8f, 1.0f, t);
-						float sway = 0.15f * std::sin((float)currentTime * 1.5f + 6.2832f * phase + copy);
-						if (fade > 0.01f)
-							placeModel(bubbles, vp, x + sway, seabedHeight(x, z) + rise, z, 6.2832f * phase, scale * fade);
-					}
-				}
-
-				// floating jellyfish
-				if (R() < 0.40f) {
-					float x = randomX(), z = randomZ(), yaw = R() * 6.2832f;
-					float height = 2.0f + 3.0f * R(), phase = R() * 6.2832f;
-					float y = seabedHeight(x, z) + height + 0.4f * std::sin((float)currentTime * 0.8f + phase);
-					if (std::fabs(z) > clear) placeModel(jellyfish, vp, x, y, z, yaw + 0.2f * (float)currentTime, 1.0f);
 				}
 			}
-		}
+			if (depthPass) busStop.renderDepth(lightVP);
+			else busStop.render(vp, lightVP, shadowTexture);
 		
-		busStop.render(vp);
-		
-		mantaAnimationTime += deltaTime * (1.0f + 1.5f * std::fabs(mantaSpeed) / mantaMaxSpeed);
-		manta.update(mantaAnimationTime);
-		manta.render(vp, (float)currentTime);
+			if (depthPass) manta.renderDepth(lightVP, (float)currentTime);
+			else manta.render(vp, lightVP, shadowTexture, (float)currentTime);
+		};
 
+		// First pass, from the light scene
+		glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+		glViewport(0, 0, shadowMapWidth, shadowMapHeight);
+		glClear(GL_DEPTH_BUFFER_BIT);
+		// cast shadows from both sides on thin faces
+		glDisable(GL_CULL_FACE);
+		drawScene(true);
+		glEnable(GL_CULL_FACE);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+		// Second pass, from the camera
+		int fbWidth, fbHeight;
+		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
+		glViewport(0, 0, fbWidth, fbHeight);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		drawScene(false);
+		
 		// FPS tracking
 		frames++;
 		fTime += deltaTime;
@@ -1748,6 +2078,8 @@ int main(void)
 	jellyfish.cleanup();
 	bubbles.cleanup();
 	manta.cleanup();
+	glDeleteFramebuffers(1, &shadowFBO);
+	glDeleteTextures(1, &shadowTexture);
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
