@@ -12,6 +12,11 @@ uniform vec3 waterColor;
 // output colour and the normal for SSAO
 layout(location = 0) out vec3 finalColor;
 layout(location = 1) out vec3 normalOutput;
+layout(location = 2) out vec3 albedoOutput;
+layout(location = 3) out float maskOutput;
+layout(location = 4) out vec3 radianceOutput;
+
+uniform int excludeFromGI;
 
 // Glow added to the lighting for jellyfish bloom
 uniform vec3 emission;
@@ -75,4 +80,8 @@ void main()
 	float fog = exp(-pow(length(worldPosition - cameraPosition) / 25.0, 2.0));
 	finalColor = mix(waterColor, surfaceColor, fog);
 	normalOutput = normal;
+	
+	albedoOutput = albedo;
+	maskOutput = (excludeFromGI == 1) ? 0.0 : 1.0;
+	radianceOutput = radiance;
 }

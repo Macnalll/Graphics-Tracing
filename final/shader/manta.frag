@@ -12,6 +12,9 @@ uniform vec3 waterColor;
 
 layout(location = 0) out vec3 finalColor;
 layout(location = 1) out vec3 normalOutput;
+layout(location = 2) out vec3 albedoOutput;
+layout(location = 3) out float maskOutput;
+layout(location = 4) out vec3 radianceOutput;
 
 uniform vec3 lightDirection;
 uniform vec3 lightIntensity;
@@ -69,4 +72,9 @@ void main()
     // Fog to hide the edge of the tile grid
     float fog = exp(-pow(length(worldPosition - cameraPosition) / 25.0, 2.0));
     finalColor = mix(waterColor, surfaceColor, fog);
+    normalOutput = normal;
+    
+    albedoOutput = albedo;
+    maskOutput = 1.0;
+    radianceOutput = direct + ambient;
 }

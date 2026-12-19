@@ -74,6 +74,10 @@ static GLuint sceneNormalTexture = 0;
 static GLuint sceneDepthTexture = 0;
 static GLuint ssaoFBO = 0;
 static GLuint ssaoTexture = 0;
+// path tracing postprocesing
+static GLuint sceneAlbedoTexture = 0;
+static GLuint sceneMaskTexture = 0;
+static GLuint sceneRadianceTexture = 0;
 // bloom only above a threshold
 static float bloomThreshold = 0.95f;
 static float bloomIntensity = 2.0f;
@@ -81,6 +85,13 @@ static float bloomIntensity = 2.0f;
 static bool useBloom = true;
 // o key for SSAO
 static bool useSSAO = true;
+
+// Path tracing textures
+static bool pathTracing = false;
+static GLuint ptIndirectTexture = 0;
+static GLuint ptGlassTexture = 0;
+// check time between pathtraced frames
+static float ptMilliseconds = 0.0f;
 
 // varied surface level outside of the road
 static const float FLAT_HALF_WIDTH = 7.0f;
@@ -170,15 +181,23 @@ static GLuint createScreenTexture(GLint internalFormat, GLenum format, GLenum ty
 static bool createSceneFramebuffer() {
 	sceneColorTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
 	sceneNormalTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
+	sceneAlbedoTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
+	sceneMaskTexture = createScreenTexture(GL_R8, GL_RED, GL_UNSIGNED_BYTE);
+	sceneRadianceTexture = createScreenTexture(GL_RGB16F, GL_RGB, GL_FLOAT);
 	sceneDepthTexture = createScreenTexture(GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_FLOAT);
 
 	glGenFramebuffers(1, &sceneFBO);
 	glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneColorTexture, 0);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, sceneNormalTexture, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, sceneAlbedoTexture, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT3, GL_TEXTURE_2D, sceneMaskTexture, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT4, GL_TEXTURE_2D, sceneRadianceTexture, 0);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTexture, 0);
-	GLenum drawBuffers[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
-	glDrawBuffers(2, drawBuffers);
+	// finalColor 0, normalOutput 1, albedoOutput 2, maskOutput 3, radianceOutput 4
+	GLenum drawBuffers[5] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2,
+							  GL_COLOR_ATTACHMENT3, GL_COLOR_ATTACHMENT4 };
+	glDrawBuffers(5, drawBuffers);
 
 	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -858,6 +877,12 @@ struct Model {
 	glm::vec3 emission = glm::vec3(0.0f);
 	GLuint emissionID;
 	
+	// Path tracing mask, ior 1 = left out of the trace mask (bubbles),
+	// ior 0 = solid, refractive with refractive index
+	int excludeFromGI = 0;
+	GLuint excludeFromGIID;
+	float ior = 0.0f;
+	
 	tinygltf::Model model;
 
 	// Each VAO corresponds to each mesh primitive in the GLTF model
@@ -973,6 +998,7 @@ struct Model {
 		lightVPID = glGetUniformLocation(programID, "lightVP");
 		shadowMapID = glGetUniformLocation(programID, "shadowMap");
 		emissionID = glGetUniformLocation(programID, "emission");
+		excludeFromGIID = glGetUniformLocation(programID, "excludeFromGI");
 		
 		// Depth-only shaders used when rendering from the light
 		depthProgramID = LoadShadersFromFile("../final/shader/depth.vert", "../final/shader/depth.frag");
@@ -1168,6 +1194,7 @@ struct Model {
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
 		glUniform3fv(emissionID, 1, &emission[0]);
+		glUniform1i(excludeFromGIID, excludeFromGI);
 
 		// Draw the GLTF model
 		glDisable(GL_CULL_FACE);
@@ -1195,14 +1222,23 @@ struct Model {
 	}
 };
 
+// List every decoration drawn for the path tracer
+struct PlacedModel {
+	Model *model;
+	glm::mat4 matrix;
+};
+static std::vector<PlacedModel> placedModels;
+static bool recordPlacedModels = false;
+
 // Draw models
 static void placeModel(Model &m, glm::mat4 vp, glm::mat4 lightVP, bool depthPass, 
 	float x, float y, float z, float yaw, float scale) {
 	m.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(x, y, z))
-	              * glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f))
-	              * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+				  * glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f))
+				  * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
 	if (depthPass) m.renderDepth(lightVP);
 	else m.render(vp, lightVP, shadowTexture);
+	if (recordPlacedModels) placedModels.push_back({ &m, m.modelMatrix });
 }
 
 // Place model on seabed
@@ -1854,6 +1890,8 @@ struct MantaRay {
 	}
 };
 
+#include "pathtracer.h"
+
 // SSAO step 2, a quad covering the whole screen, for each
 // pixel it reads the depth and normal maps and estimates an occlusion value
 struct SSAOPass {
@@ -1960,6 +1998,17 @@ struct PostPass {
 	GLuint intensityID;
 	GLuint useSSAOID;
 	GLuint useBloomID;
+	GLuint ptIndirectTextureID;
+	GLuint ptGlassTextureID;
+	GLuint radianceTextureID;
+	GLuint albedoTextureID;
+	GLuint maskTextureID;
+	GLuint normalTextureID;
+	GLuint depthTextureID;
+	GLuint invVPID;
+	GLuint cameraPositionID;
+	GLuint waterColorID;
+	GLuint usePTID;
 	GLuint programID;
 
 	void initialize() {
@@ -1981,9 +2030,20 @@ struct PostPass {
 		intensityID = glGetUniformLocation(programID, "intensity");
 		useSSAOID = glGetUniformLocation(programID, "useSSAO");
 		useBloomID = glGetUniformLocation(programID, "useBloom");
+		ptIndirectTextureID = glGetUniformLocation(programID, "ptIndirectTexture");
+		ptGlassTextureID = glGetUniformLocation(programID, "ptGlassTexture");
+		radianceTextureID = glGetUniformLocation(programID, "radianceTexture");
+		albedoTextureID = glGetUniformLocation(programID, "albedoTexture");
+		maskTextureID = glGetUniformLocation(programID, "maskTexture");
+		normalTextureID = glGetUniformLocation(programID, "normalTexture");
+		depthTextureID = glGetUniformLocation(programID, "depthTexture");
+		invVPID = glGetUniformLocation(programID, "invVP");
+		cameraPositionID = glGetUniformLocation(programID, "cameraPosition");
+		waterColorID = glGetUniformLocation(programID, "waterColor");
+		usePTID = glGetUniformLocation(programID, "usePT");
 	}
 
-	void render() {
+	void render(glm::mat4 vp) {
 		glUseProgram(programID);
 		glBindVertexArray(vertexArrayID);
 
@@ -2005,6 +2065,22 @@ struct PostPass {
 		glBindTexture(GL_TEXTURE_2D, ssaoTexture);
 		glUniform1i(ssaoTextureID, 1);
 
+		// path tracing results with all scene targets for implementation
+		glm::mat4 invVP = glm::inverse(vp);
+		glUniformMatrix4fv(invVPID, 1, GL_FALSE, &invVP[0][0]);
+		glUniform3fv(cameraPositionID, 1, &eye_center[0]);
+		glUniform3fv(waterColorID, 1, &waterColor[0]);
+		glUniform1i(usePTID, pathTracing ? 1 : 0);
+		GLuint textures[7] = { ptIndirectTexture, ptGlassTexture, sceneRadianceTexture, sceneAlbedoTexture,
+							   sceneMaskTexture, sceneNormalTexture, sceneDepthTexture };
+		GLuint samplerIDs[7] = { ptIndirectTextureID, ptGlassTextureID, radianceTextureID, albedoTextureID,
+								 maskTextureID, normalTextureID, depthTextureID };
+		for (int i = 0; i < 7; ++i) {
+			glActiveTexture(GL_TEXTURE2 + i);
+			glBindTexture(GL_TEXTURE_2D, textures[i]);
+			glUniform1i(samplerIDs[i], 2 + i);
+		}
+		
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 
 		glDisableVertexAttribArray(0);
@@ -2094,8 +2170,18 @@ int main(void)
 	// jellyfish glow, which is affected by bloom
 	jellyfish.emission = glm::vec3(0.6f, 0.4f, 0.7f);
 	
+	// bubbles refract light with 1 refractive index
+	// do not include glowing jellyfish for tracing
+	bubbles.ior = AIR_IOR;
+	bubbles.excludeFromGI = 1;
+	jellyfish.excludeFromGI = 1;
+	
 	BusStop busStop;
 	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
+	
+	// uses same triangles as busStop
+	PathTracer pathTracer;
+	pathTracer.initialize(busStop);
 	
 	const glm::vec3 mantaStart(5.0f, 1.5f, 8.0f);
 	const float mantaStartYaw = -1.5708f;
@@ -2113,7 +2199,7 @@ int main(void)
 
 	std::cout << "Manta: Up/Down swim forwards/backwards, Left/Right turn, W/S rise/sink\n"
 			  << "C: free camera on/off (arrow keys then move the camera), R: reset, Esc: quit\n" 
-	          << "B: bloom on/off, O: SSAO on/off" << std::endl;
+	          << "B: bloom on/off, O: SSAO on/off, T : path tracing on/off" << std::endl;
 
 	// Time and frame rate tracking (lab 4)
 	static double lastTime = glfwGetTime();
@@ -2285,13 +2371,30 @@ int main(void)
 		// and not the screen
 		glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
 		glViewport(0, 0, screenWidth, screenHeight);
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		// clear each render target to water colour for the image,
+		// and 0 for the rest so nothing is drawn
+		const GLfloat waterClear[4] = { waterColor.r, waterColor.g, waterColor.b, 0.0f };
+		const GLfloat zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		glClearBufferfv(GL_COLOR, 0, waterClear);
+		for (int i = 1; i < 5; ++i) glClearBufferfv(GL_COLOR, i, zero);
+		glClear(GL_DEPTH_BUFFER_BIT);
+		// list the decorations for the path tracer
+		placedModels.clear();
+		recordPlacedModels = pathTracing;
 		drawScene(false);
+		recordPlacedModels = false;
+		
+		if (pathTracing) {
+			pathTracer.setScene(placedModels, manta, (float)currentTime, eye_center);
+			pathTracer.trace(vp, eye_center);
+		} else {
+			pathTracer.resetHistory();
+		}
 		
 		// Third pass, SSAO step 2 occlusion for every pixel, from the depth and normal maps
 		glDisable(GL_DEPTH_TEST);
 		glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
-		float focalLength = projectionMatrix[1][1] * screenHeight * 0.5f;
+		float focalLength = projectionMatrix[1][1] * screenHeight * 0.5f;   // pixels per metre at 1 m
 		ssaoPass.render(vp, focalLength);
 
 		// Fourth pass, to the screen with SSAO step 3, occlusion and bloom
@@ -2299,7 +2402,7 @@ int main(void)
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
 		glViewport(0, 0, fbWidth, fbHeight);
-		postPass.render();
+		postPass.render(vp);
 		glEnable(GL_DEPTH_TEST);
 		
 		// FPS tracking
@@ -2312,6 +2415,7 @@ int main(void)
 
 			std::stringstream stream;
 			stream << std::fixed << std::setprecision(2) << "Seabed tile | Frames per second (FPS): " << fps;
+			if (pathTracing) stream << " | path tracing " << std::setprecision(0) << ptMilliseconds << " ms";
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -2348,6 +2452,10 @@ int main(void)
 	glDeleteTextures(1, &sceneColorTexture);
 	glDeleteTextures(1, &sceneDepthTexture);
 	glDeleteTextures(1, &sceneNormalTexture);
+	glDeleteTextures(1, &sceneAlbedoTexture);
+	glDeleteTextures(1, &sceneMaskTexture);
+	glDeleteTextures(1, &sceneRadianceTexture);
+	pathTracer.cleanup();
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
@@ -2390,6 +2498,11 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	{
 		useSSAO = !useSSAO;
 		std::cout << "SSAO " << (useSSAO ? "on" : "off") << std::endl;
+	}
+	if (key == GLFW_KEY_T && action == GLFW_PRESS)
+	{
+		pathTracing = !pathTracing;
+		std::cout << "path tracing " << (pathTracing ? "on" : "off") << std::endl;
 	}
 
 	// arrow keys move the camera only in free-camera mode
