@@ -93,6 +93,8 @@ static GLuint ptGlassTexture = 0;
 // check time between pathtraced frames
 static float ptMilliseconds = 0.0f;
 
+static bool introPlaying = true;
+
 // varied surface level outside of the road
 static const float FLAT_HALF_WIDTH = 7.0f;
 static const float HILL_BLEND = 5.0f;
@@ -694,7 +696,11 @@ struct BusStop {
 		addBox(glm::vec3(1.8f, 3.35f, 0.4f), glm::vec3(0.08f, 0.42f, 0.42f), signRed);
 		addBox(glm::vec3(1.885f, 3.35f, 0.4f), glm::vec3(0.005f, 0.1f, 0.27f), white);
 		addBox(glm::vec3(1.715f, 3.35f, 0.4f), glm::vec3(0.005f, 0.1f, 0.27f), white);
+		createBuffers();
+	}
 
+	// Buffers, shaders and texture for the Bus Stop and Bus
+	void createBuffers() {
 		// Create array and buffer objects
 		glGenVertexArrays(1, &vertexArrayID);
 		glBindVertexArray(vertexArrayID);
@@ -835,6 +841,63 @@ struct BusStop {
 		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
 		glDeleteProgram(depthProgramID);
+	}
+};
+
+struct Bus : BusStop {
+	// Wheel: a cylinder lying across the bus (along z), centre c
+	void addWheel(glm::vec3 c, float radius, float halfWidth, glm::vec3 color) {
+		const int segments = 12;
+		glm::vec3 side(0.0f, 0.0f, halfWidth);
+		for (int i = 0; i < segments; ++i) {
+			float a0 = 2.0f * 3.14159265f * i / segments, a1 = 2.0f * 3.14159265f * (i + 1) / segments;
+			glm::vec3 r0(std::cos(a0) * radius, std::sin(a0) * radius, 0.0f);
+			glm::vec3 r1(std::cos(a1) * radius, std::sin(a1) * radius, 0.0f);
+			glm::vec3 outward = glm::normalize(r0 + r1);
+			// tyre
+			addTriangle(c + r0 - side, c + r1 - side, c + r1 + side, outward, color);
+			addTriangle(c + r0 - side, c + r1 + side, c + r0 + side, outward, color);
+			// both flat sides
+			addTriangle(c + side, c + r0 + side, c + r1 + side, glm::vec3(0, 0, 1), color);
+			addTriangle(c - side, c + r0 - side, c + r1 - side, glm::vec3(0, 0, -1), color);
+		}
+	}
+
+	// The bus faces -x (its front is at -x), 10 m long and 2.4 m wide
+	void initialize(glm::vec3 position, float rotationY) {
+		this->position = position;
+		this->rotationY = rotationY;
+
+		glm::vec3 paint(0.8f, 0.15f, 0.12f), roofWhite(0.9f, 0.9f, 0.88f), window(0.1f, 0.14f, 0.18f);
+		glm::vec3 tyre(0.08f, 0.08f, 0.08f), headlight(1.0f, 0.95f, 0.7f), taillight(0.9f, 0.05f, 0.05f);
+		glm::vec3 bumper(0.2f, 0.2f, 0.22f);
+
+		// body and roof
+		addBox(glm::vec3(0.0f, 1.75f, 0.0f), glm::vec3(5.0f, 1.25f, 1.2f), paint);
+		addBox(glm::vec3(0.0f, 3.05f, 0.0f), glm::vec3(4.8f, 0.05f, 1.1f), roofWhite);
+		// window bands along both sides, windscreen at the front, rear window
+		addBox(glm::vec3(0.4f, 2.25f, 1.205f), glm::vec3(4.2f, 0.45f, 0.01f), window);
+		addBox(glm::vec3(0.4f, 2.25f, -1.205f), glm::vec3(4.2f, 0.45f, 0.01f), window);
+		addBox(glm::vec3(-5.005f, 2.05f, 0.0f), glm::vec3(0.01f, 0.7f, 1.0f), window);
+		addBox(glm::vec3(5.005f, 2.35f, 0.0f), glm::vec3(0.01f, 0.35f, 0.9f), window);
+		// doors on the bus stop side (+z)
+		addBox(glm::vec3(-3.9f, 1.55f, 1.21f), glm::vec3(0.5f, 1.05f, 0.01f), window);
+		addBox(glm::vec3(0.8f, 1.55f, 1.21f), glm::vec3(0.5f, 1.05f, 0.01f), window);
+		// destination sign above the windscreen
+		addBox(glm::vec3(-5.01f, 2.85f, 0.0f), glm::vec3(0.01f, 0.12f, 0.8f), glm::vec3(0.95f, 0.75f, 0.2f));
+		// lights and bumpers
+		addBox(glm::vec3(-5.02f, 0.9f, 0.85f), glm::vec3(0.02f, 0.12f, 0.2f), headlight);
+		addBox(glm::vec3(-5.02f, 0.9f, -0.85f), glm::vec3(0.02f, 0.12f, 0.2f), headlight);
+		addBox(glm::vec3(5.02f, 0.95f, 0.9f), glm::vec3(0.02f, 0.2f, 0.15f), taillight);
+		addBox(glm::vec3(5.02f, 0.95f, -0.9f), glm::vec3(0.02f, 0.2f, 0.15f), taillight);
+		addBox(glm::vec3(-5.05f, 0.6f, 0.0f), glm::vec3(0.05f, 0.1f, 1.15f), bumper);
+		addBox(glm::vec3(5.05f, 0.6f, 0.0f), glm::vec3(0.05f, 0.1f, 1.15f), bumper);
+		// wheels
+		for (float x : { -3.3f, 3.3f })
+			for (float z : { -1.03f, 1.03f })
+				addWheel(glm::vec3(x, 0.5f, z), 0.5f, 0.15f, tyre);
+
+		createBuffers();
 	}
 };
 
@@ -2179,6 +2242,17 @@ int main(void)
 	BusStop busStop;
 	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
 	
+	// Bus initial scene
+	Bus bus;
+	bus.initialize(glm::vec3(-1.0f, 0.0f, 1.6f), 0.0f);
+	bool busLoaded = true;
+	float busSpeed = 0.0f;
+	float introTime = 0.0f;
+	const float busWait = 1.5f;
+	const float busAcceleration = 3.0f;
+	const float busMaxSpeed = 15.0f;
+	const float busUnloadDistance = 55.0f;
+	
 	// uses same triangles as busStop
 	PathTracer pathTracer;
 	pathTracer.initialize(busStop);
@@ -2219,10 +2293,24 @@ int main(void)
 			manta.bank = 0.0f;
 			mantaSpeed = 0.0f;
 		}
+		
+		if (busLoaded) {
+			introTime += deltaTime;
+			if (introTime > busWait) {
+				busSpeed = std::min(busSpeed + busAcceleration * deltaTime, busMaxSpeed);
+				bus.position.x -= busSpeed * deltaTime;
+			}
+			if (glm::length(bus.position - eye_center) > busUnloadDistance) {
+				bus.cleanup();
+				busLoaded = false;
+				introPlaying = false;
+				std::cout << "Missed the last bus... you can swim now" << std::endl;
+			}
+		}
 
 		// Manta controls
 		float turnInput = 0.0f, moveInput = 0.0f, climbInput = 0.0f;
-		if (!freeCamera) {
+		if (!freeCamera && !introPlaying) {
 			if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) turnInput += 1.0f;
 			if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) turnInput -= 1.0f;
 			if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) moveInput += 1.0f;
@@ -2352,6 +2440,14 @@ int main(void)
 			}
 			if (depthPass) busStop.renderDepth(lightVP);
 			else busStop.render(vp, lightVP, shadowTexture);
+			
+			if (busLoaded) {
+				if (depthPass) bus.renderDepth(lightVP);
+				else bus.render(vp, lightVP, shadowTexture);
+			}
+			
+			if (depthPass) busStop.renderDepth(lightVP);
+			else busStop.render(vp, lightVP, shadowTexture);
 		
 			if (depthPass) manta.renderDepth(lightVP, (float)currentTime);
 			else manta.render(vp, lightVP, shadowTexture, (float)currentTime);
@@ -2430,6 +2526,7 @@ int main(void)
 	tile.cleanup();
 	road.cleanup();
 	busStop.cleanup();
+	if (busLoaded) bus.cleanup();
 	rockBig.cleanup();
 	rockSmall.cleanup();
 	seaArch.cleanup();
@@ -2469,6 +2566,10 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
 	glm::vec3 forward(std::sin(cameraYaw), 0.0f, std::cos(cameraYaw));
 
+	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
+		glfwSetWindowShouldClose(window, GL_TRUE);
+	if (introPlaying) return;
+	
 	if (key == GLFW_KEY_C && action == GLFW_PRESS)
 	{
 		freeCamera = !freeCamera;
@@ -2485,8 +2586,6 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 		resetRequested = true;
 		freeCamera = false;
 	}
-	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
-		glfwSetWindowShouldClose(window, GL_TRUE);
 	
 	// switch the effects off and on, to compare
 	if (key == GLFW_KEY_B && action == GLFW_PRESS)
