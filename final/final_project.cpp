@@ -946,6 +946,11 @@ struct Model {
 	GLuint excludeFromGIID;
 	float ior = 0.0f;
 	
+	// collision
+	bool solid = false;
+	float collisionRadius;
+	float collisionHeight;
+	
 	tinygltf::Model model;
 
 	// Each VAO corresponds to each mesh primitive in the GLTF model
@@ -1043,6 +1048,8 @@ struct Model {
 		           * glm::translate(glm::mat4(1.0f), glm::vec3(-0.5f * (lo.x + hi.x), -lo.y, -0.5f * (lo.z + hi.z)))
 		           * nodeRotation;
 		size = scale * std::max(extent.x, std::max(extent.y, extent.z));
+		collisionRadius = 0.85f * 0.5f * scale * std::max(extent.x, extent.z);
+		collisionHeight = scale * extent.y;
 		modelMatrix = glm::mat4(1.0f);
 
 		// use tile shaders for fog
@@ -1293,6 +1300,15 @@ struct PlacedModel {
 static std::vector<PlacedModel> placedModels;
 static bool recordPlacedModels = false;
 
+// all objects colliding
+struct Collider {
+	float x, z;
+	float radius;
+	float bottom, top;
+};
+static std::vector<Collider> colliders;
+static bool recordColliders = false;
+
 // Draw models
 static void placeModel(Model &m, glm::mat4 vp, glm::mat4 lightVP, bool depthPass, 
 	float x, float y, float z, float yaw, float scale) {
@@ -1302,6 +1318,8 @@ static void placeModel(Model &m, glm::mat4 vp, glm::mat4 lightVP, bool depthPass
 	if (depthPass) m.renderDepth(lightVP);
 	else m.render(vp, lightVP, shadowTexture);
 	if (recordPlacedModels) placedModels.push_back({ &m, m.modelMatrix });
+	if (recordColliders && m.solid)
+		colliders.push_back({ x, z, m.collisionRadius * scale, y, y + m.collisionHeight * scale });
 }
 
 // Place model on seabed
@@ -2239,8 +2257,24 @@ int main(void)
 	bubbles.excludeFromGI = 1;
 	jellyfish.excludeFromGI = 1;
 	
+	rockBig.solid = true;
+	rockSmall.solid = true;
+	seaArch.solid = true;
+	chest.solid = true;
+	crab.solid = true;
+	jellyfish.solid = true;
+	
 	BusStop busStop;
 	busStop.initialize(glm::vec3(0.0f, 0.0f, 5.0f), 3.14159265f);
+	
+	// collision for bus
+	const std::vector<Collider> busStopColliders = {
+		{ -0.65f, 5.2f, 0.75f, 0.0f, 2.5f },
+		{  0.65f, 5.2f, 0.75f, 0.0f, 2.5f },
+		{ -1.8f,  4.6f, 0.45f, 0.0f, 3.8f },
+	};
+	const float mantaRadius = 1.0f;
+	const float mantaHalfHeight = 0.4f;
 	
 	// Bus initial scene
 	Bus bus;
@@ -2329,6 +2363,21 @@ int main(void)
 		manta.position.y = glm::clamp(manta.position.y + climbInput * mantaClimbSpeed * deltaTime, 
 			groundHeight + 0.8f, groundHeight + 8.0f);
 
+		// collision movement
+		auto pushOut = [&](const Collider &c) {
+			if (manta.position.y - mantaHalfHeight > c.top || manta.position.y + mantaHalfHeight < c.bottom) return;
+			glm::vec2 away(manta.position.x - c.x, manta.position.z - c.z);
+			float distance = glm::length(away);
+			float minDistance = c.radius + mantaRadius;
+			if (distance >= minDistance) return;
+			if (distance < 1e-4f) away = glm::vec2(-mantaForward.x, -mantaForward.z), distance = 1.0f;
+			glm::vec2 edge = glm::vec2(c.x, c.z) + away / distance * minDistance;
+			manta.position.x = edge.x;
+			manta.position.z = edge.y;
+		};
+		for (const Collider &c : colliders) pushOut(c);
+		for (const Collider &c : busStopColliders) pushOut(c);
+		
 		// camera does not follow movement directly, eases into movement instead
 		if (!freeCamera) {
 			glm::vec3 target = manta.position - mantaForward * followDistance + glm::vec3(0.0f, followHeight, 0.0f);
@@ -2477,8 +2526,11 @@ int main(void)
 		// list the decorations for the path tracer
 		placedModels.clear();
 		recordPlacedModels = pathTracing;
+		colliders.clear();
+		recordColliders = true;
 		drawScene(false);
 		recordPlacedModels = false;
+		recordColliders = false;
 		
 		if (pathTracing) {
 			pathTracer.setScene(placedModels, manta, (float)currentTime, eye_center);
