@@ -2487,8 +2487,6 @@ int main(void)
 					}
 				}
 			}
-			if (depthPass) busStop.renderDepth(lightVP);
-			else busStop.render(vp, lightVP, shadowTexture);
 			
 			if (busLoaded) {
 				if (depthPass) bus.renderDepth(lightVP);
